@@ -246,4 +246,28 @@ document.addEventListener("DOMContentLoaded", () => {
   clearLogsBtn.addEventListener("click", () => {
     chrome.runtime.sendMessage({ action: "CLEAR_LOGS" }, () => renderLogs([]));
   });
+
+  // Firefox MV3 host_permissions are optional by default; show one-click grant banner only when missing
+  const permCard = document.getElementById("permCard");
+  const grantPermBtn = document.getElementById("grantPermBtn");
+  const requiredOrigins = (chrome.runtime.getManifest && chrome.runtime.getManifest().host_permissions) || ["http://*/*", "https://*/*"];
+  function refreshHostPermissionBanner() {
+    if (!permCard || !chrome.permissions || !chrome.permissions.contains) return;
+    try {
+      chrome.permissions.contains({ origins: ["http://*/*", "https://*/*"] }, (granted) => {
+        if (chrome.runtime.lastError) return;
+        permCard.style.display = granted ? "none" : "block";
+      });
+    } catch (_) {}
+  }
+  refreshHostPermissionBanner();
+  if (grantPermBtn && chrome.permissions && chrome.permissions.request) {
+    grantPermBtn.addEventListener("click", () => {
+      chrome.permissions.request({ origins: requiredOrigins }, (granted) => {
+        if (granted && permCard) {
+          permCard.style.display = "none";
+        }
+      });
+    });
+  }
 });

@@ -1,4 +1,4 @@
-# MoePans 测活助手 (`moepans-checker` v1.2.19)
+# MoePans 测活助手 (`moepans-checker` v1.2.20)
 
 面向 MoePans 站点的轻量级浏览器扩展（Manifest V3），用于通过**双轨众包测活**协助站长自动识别失效网盘分享、采集多级目录结构、估算真实文件总大小并提取分享者昵称。
 
@@ -34,6 +34,14 @@
 1. 打开浏览器扩展页（`edge://extensions` 或 `chrome://extensions`）并开启「开发人员模式」。
 2. 将 `.crx` 文件直接拖入扩展页安装，或解压压缩包后点击「加载解压缩的扩展」选择目录。
 3. 刷新 MoePans 站点页面即可自动连接（顶部显示「助手已就绪」）。
+
+
+## Firefox 安装
+
+前往 [GitHub Releases](https://github.com/MoePans/moepans-checker/releases/) 下载已通过 Mozilla AMO 签名的 `moepans-checker-firefox.xpi`：
+
+1. 将 `.xpi` 文件直接拖入 Firefox 浏览器窗口并确认安装（或打开 `about:addons` → 点击右上角齿轮 →「从文件安装附加组件」）。
+2. 安装后点击工具栏中的 **MoePans 测活助手** 图标，若顶部出现黄色提示栏，点击 **「一键授权」** 放行站点与网盘测活权限即可使用。
 
 ## 隐私与安全边界
 

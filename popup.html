@@ -94,6 +94,19 @@
     .badge-dead { background: #78350f; color: #fbbf24; }
     .badge-uncertain { background: #334155; color: #cbd5e1; }
     .muted { color: #64748b; }
+        .perm-card { background: #451a03; border-color: #b45309; }
+    .perm-btn {
+      background: #f59e0b;
+      color: #0f172a;
+      border: none;
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .perm-btn:hover { background: #fbbf24; }
     .empty { color: #64748b; text-align: center; padding: 14px 0; }
   </style>
 </head>
@@ -101,6 +114,16 @@
   <div class="header">
     <div class="title">MoePans 测活助手</div>
     <span class="ver" id="extVer">v1.2.18</span>
+  </div>
+
+  <div class="card perm-card" id="permCard" style="display:none;">
+    <div class="row">
+      <div>
+        <div class="label" style="color:#fde68a;">需要授权网站访问权限</div>
+        <div class="desc" style="color:#fcd34d;">Firefox MV3 需手动授权后才能连接 MoePans 与探测网盘链接</div>
+      </div>
+      <button class="perm-btn" id="grantPermBtn">一键授权</button>
+    </div>
   </div>
 
   <div class="card">

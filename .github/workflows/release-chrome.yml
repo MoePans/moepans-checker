@@ -1,4 +1,4 @@
-name: Build & Release Chrome Extension
+name: Build & Release Browser Extensions (Chrome & Firefox)
 
 on:
   push:
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-chrome-${{ github.ref }}
+  group: release-extensions-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Validate manifest, rules, and JS syntax
         id: meta
@@ -50,19 +50,41 @@ jobs:
             node --check "$f"
           done
 
-      - name: Stage clean extension bundle and build ZIP
+      - name: Stage Chrome & Firefox extension bundles
         run: |
           rm -rf dist
-          mkdir -p dist/moepans-checker
+          mkdir -p dist/moepans-checker dist/firefox dist/firefox-signed
           cp -r manifest.json background.js content_moepans.js content_netdisk.js popup.html popup.js rules.json icons dist/moepans-checker/
+          cp -r manifest.json background.js content_moepans.js content_netdisk.js popup.html popup.js rules.json icons dist/firefox/
+
+          # Build unpacked Chrome ZIP
           (cd dist/moepans-checker && zip -r "../moepans-checker-v${{ steps.meta.outputs.version }}.zip" .)
+
+          # Transform Firefox MV3 manifest (background.scripts + browser_specific_settings.gecko)
+          node -e '
+            const fs = require("fs");
+            const p = "dist/firefox/manifest.json";
+            const m = JSON.parse(fs.readFileSync(p, "utf8"));
+            m.background = { scripts: ["background.js"] };
+            m.browser_specific_settings = {
+              gecko: {
+                id: "moepans-checker@moepans.top",
+                strict_min_version: "113.0",
+                data_collection_permissions: {
+                  required: ["none"]
+                }
+              }
+            };
+            fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n", "utf8");
+            console.log("Generated Firefox MV3 manifest for version", m.version);
+          '
 
       - name: Pack signed Chrome CRX3 package
         env:
           CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
         run: |
           if [ -z "$CRX_PRIVATE_KEY" ]; then
-            echo "::error::Missing repository secret CRX_PRIVATE_KEY. Please add moepans-checker.pem to Settings -> Secrets and variables -> Actions -> CRX_PRIVATE_KEY."
+            echo "::error::Missing repository secret CRX_PRIVATE_KEY."
             exit 1
           fi
           umask 077
@@ -72,19 +94,45 @@ jobs:
             google-chrome --headless=new --no-sandbox \
               --pack-extension="${GITHUB_WORKSPACE}/dist/moepans-checker" \
               --pack-extension-key="${RUNNER_TEMP}/moepans-checker.pem"
-            mv "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" 2>/dev/null || true
           else
             npx --yes crx3 -p "${RUNNER_TEMP}/moepans-checker.pem" \
               -o "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" \
               "${GITHUB_WORKSPACE}/dist/moepans-checker"
           fi
 
-          # Verify CRX3 magic header ("Cr24")
           MAGIC=$(head -c 4 "${GITHUB_WORKSPACE}/dist/moepans-checker.crx")
           if [ "$MAGIC" != "Cr24" ]; then
             echo "::error::Generated CRX file has invalid header: $MAGIC"
             exit 1
           fi
+
+      - name: Sign Firefox XPI via Mozilla AMO (unlisted)
+        id: firefox_sign
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
+            echo "::warning::AMO_JWT_ISSUER or AMO_JWT_SECRET not configured; skipping Firefox XPI signing."
+            echo "has_xpi=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          npx --yes web-ext sign \
+            --channel=unlisted \
+            --source-dir="${GITHUB_WORKSPACE}/dist/firefox" \
+            --artifacts-dir="${GITHUB_WORKSPACE}/dist/firefox-signed" \
+            --api-key="$AMO_JWT_ISSUER" \
+            --api-secret="$AMO_JWT_SECRET" \
+            --approval-timeout=300000
+
+          XPI_SRC=$(ls -1 "${GITHUB_WORKSPACE}/dist/firefox-signed"/*.xpi | head -n 1)
+          if [ -z "$XPI_SRC" ] || [ ! -f "$XPI_SRC" ]; then
+            echo "::error::web-ext sign did not produce an .xpi file"
+            exit 1
+          fi
+          cp "$XPI_SRC" "${GITHUB_WORKSPACE}/dist/moepans-checker-firefox.xpi"
+          echo "has_xpi=true" >> "$GITHUB_OUTPUT"
           ls -lh "${GITHUB_WORKSPACE}/dist/"
 
       - name: Clean up private key
@@ -96,15 +144,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: v${{ steps.meta.outputs.version }}
           VERSION: ${{ steps.meta.outputs.version }}
+          HAS_XPI: ${{ steps.firefox_sign.outputs.has_xpi }}
         run: |
-          CRX_FILE="dist/moepans-checker.crx"
-          ZIP_FILE="dist/moepans-checker-v${VERSION}.zip"
+          ASSETS=("dist/moepans-checker.crx" "dist/moepans-checker-v${VERSION}.zip")
+          if [ "$HAS_XPI" = "true" ] && [ -f "dist/moepans-checker-firefox.xpi" ]; then
+            ASSETS+=("dist/moepans-checker-firefox.xpi")
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists, updating assets..."
-            gh release upload "$TAG" "$CRX_FILE" "$ZIP_FILE" --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             echo "Creating new release $TAG..."
-            gh release create "$TAG" "$CRX_FILE" "$ZIP_FILE" \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "moepans-checker ${TAG}" \
               --generate-notes
           fi
