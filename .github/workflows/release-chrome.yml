@@ -1,0 +1,110 @@
+name: Build & Release Chrome Extension
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "manifest.json"
+      - "background.js"
+      - "content_moepans.js"
+      - "content_netdisk.js"
+      - "popup.html"
+      - "popup.js"
+      - "rules.json"
+      - "icons/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-chrome-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validate manifest, rules, and JS syntax
+        id: meta
+        run: |
+          node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const rules = JSON.parse(fs.readFileSync("rules.json", "utf8"));
+            if (!manifest.version) throw new Error("manifest.json missing version");
+            if (!Array.isArray(rules) || rules.length === 0) throw new Error("rules.json invalid");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${manifest.version}\n`);
+            console.log("Validated version:", manifest.version, "rules:", rules.length);
+          '
+          for f in background.js content_moepans.js content_netdisk.js popup.js; do
+            node --check "$f"
+          done
+
+      - name: Stage clean extension bundle and build ZIP
+        run: |
+          rm -rf dist
+          mkdir -p dist/moepans-checker
+          cp -r manifest.json background.js content_moepans.js content_netdisk.js popup.html popup.js rules.json icons dist/moepans-checker/
+          (cd dist/moepans-checker && zip -r "../moepans-checker-v${{ steps.meta.outputs.version }}.zip" .)
+
+      - name: Pack signed Chrome CRX3 package
+        env:
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+        run: |
+          if [ -z "$CRX_PRIVATE_KEY" ]; then
+            echo "::error::Missing repository secret CRX_PRIVATE_KEY. Please add moepans-checker.pem to Settings -> Secrets and variables -> Actions -> CRX_PRIVATE_KEY."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$CRX_PRIVATE_KEY" > "${RUNNER_TEMP}/moepans-checker.pem"
+
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --headless=new --no-sandbox \
+              --pack-extension="${GITHUB_WORKSPACE}/dist/moepans-checker" \
+              --pack-extension-key="${RUNNER_TEMP}/moepans-checker.pem"
+            mv "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" 2>/dev/null || true
+          else
+            npx --yes crx3 -p "${RUNNER_TEMP}/moepans-checker.pem" \
+              -o "${GITHUB_WORKSPACE}/dist/moepans-checker.crx" \
+              "${GITHUB_WORKSPACE}/dist/moepans-checker"
+          fi
+
+          # Verify CRX3 magic header ("Cr24")
+          MAGIC=$(head -c 4 "${GITHUB_WORKSPACE}/dist/moepans-checker.crx")
+          if [ "$MAGIC" != "Cr24" ]; then
+            echo "::error::Generated CRX file has invalid header: $MAGIC"
+            exit 1
+          fi
+          ls -lh "${GITHUB_WORKSPACE}/dist/"
+
+      - name: Clean up private key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/moepans-checker.pem"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          CRX_FILE="dist/moepans-checker.crx"
+          ZIP_FILE="dist/moepans-checker-v${VERSION}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, updating assets..."
+            gh release upload "$TAG" "$CRX_FILE" "$ZIP_FILE" --clobber
+          else
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" "$CRX_FILE" "$ZIP_FILE" \
+              --title "moepans-checker ${TAG}" \
+              --generate-notes
+          fi
