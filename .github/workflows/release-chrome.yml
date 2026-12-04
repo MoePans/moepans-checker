@@ -160,8 +160,20 @@ jobs:
             console.log(`::warning::Missing ${missing.join(", ")}. Skipping Firefox signing.`);
             process.exit(0);
           }
-          if (!/^user:[0-9]+:[0-9]+$/.test(issuer) || /\s/.test(secret)) {
-            console.log("::error::Invalid AMO credential format. Paste the full JWT issuer and matching private key from Manage API Keys.");
+          const issuerPattern = /^user:[0-9]+:[0-9]+$/;
+          const formatErrors = [];
+          if (!issuerPattern.test(issuer)) {
+            formatErrors.push("AMO_JWT_ISSUER: expected only the full issuer in user:<number>:<number> format.");
+          }
+          if (issuerPattern.test(secret)) {
+            formatErrors.push("AMO_JWT_SECRET: contains an issuer. Paste the matching private key instead.");
+          } else if (/\s/.test(secret)) {
+            formatErrors.push("AMO_JWT_SECRET: contains whitespace inside the value. Paste only the private key on one line.");
+          } else if (/[.…"']/.test(secret)) {
+            formatErrors.push("AMO_JWT_SECRET: contains masking dots or quotation marks. Paste the full unmasked private key.");
+          }
+          if (formatErrors.length) {
+            for (const error of formatErrors) console.log(`::error::${error}`);
             process.exit(1);
           }
 
