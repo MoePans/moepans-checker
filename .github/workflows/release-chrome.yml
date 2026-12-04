@@ -143,17 +143,63 @@ jobs:
             console.log("Generated Firefox MV3 manifest for version", m.version);
           '
 
-      - name: Sign Firefox XPI via Mozilla AMO (unlisted)
-        id: firefox_sign
+      - name: Check Mozilla AMO credentials
+        id: amo_auth
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
-          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
-            echo "::warning::AMO_JWT_ISSUER or AMO_JWT_SECRET not configured; skipping Firefox XPI signing."
-            echo "has_xpi=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          node --input-type=module <<'JS'
+          import { createHmac, randomUUID } from "node:crypto";
+          import { appendFileSync } from "node:fs";
+
+          const issuer = process.env.AMO_JWT_ISSUER.trim();
+          const secret = process.env.AMO_JWT_SECRET.trim();
+          if (!issuer || !secret) {
+            const missing = [!issuer && "AMO_JWT_ISSUER", !secret && "AMO_JWT_SECRET"].filter(Boolean);
+            console.log(`::warning::Missing ${missing.join(", ")}. Skipping Firefox signing.`);
+            process.exit(0);
+          }
+          if (!/^user:[0-9]+:[0-9]+$/.test(issuer) || /\s/.test(secret)) {
+            console.log("::error::Invalid AMO credential format. Paste the full JWT issuer and matching private key from Manage API Keys.");
+            process.exit(1);
+          }
+
+          const encode = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
+          const iat = Math.floor(Date.now() / 1000);
+          const body = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+            iss: issuer, jti: randomUUID(), iat, exp: iat + 60,
+          })}`;
+          const signature = createHmac("sha256", secret).update(body).digest("base64url");
+          const response = await fetch("https://addons.mozilla.org/api/v5/accounts/profile/", {
+            headers: { Authorization: `JWT ${body}.${signature}`, Accept: "application/json" },
+            redirect: "error",
+            signal: AbortSignal.timeout(20_000),
+          }).catch(() => null);
+          if (!response?.ok) {
+            const data = await response?.json().catch(() => null);
+            const knownCodes = new Set(["ERROR_INVALID_HEADER", "ERROR_SIGNATURE_EXPIRED",
+              "ERROR_DECODING_SIGNATURE", "ERROR_AUTHENTICATION_EXPIRED", "2FA_REQUIRED"]);
+            const code = knownCodes.has(data?.code) ? ` (${data.code})` : "";
+            const hint = response?.status === 401
+              ? " Replace both GitHub secrets with the issuer and private key from the same current AMO credential."
+              : "";
+            console.log(`::error::AMO authentication check failed: ${response ? `HTTP ${response.status}` : "network error"}${code}.${hint}`);
+            process.exit(1);
+          }
+          console.log("Mozilla AMO accepted the configured credential.");
+          appendFileSync(process.env.GITHUB_OUTPUT, "authenticated=true\n");
+          JS
+
+      - name: Sign Firefox XPI via Mozilla AMO (unlisted)
+        id: firefox_sign
+        if: steps.amo_auth.outputs.authenticated == 'true'
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          AMO_JWT_ISSUER=$(node -p 'process.env.AMO_JWT_ISSUER.trim()')
+          AMO_JWT_SECRET=$(node -p 'process.env.AMO_JWT_SECRET.trim()')
 
           npx --yes web-ext sign \
             --channel=unlisted \
@@ -162,7 +208,7 @@ jobs:
             --api-key="$AMO_JWT_ISSUER" \
             --api-secret="$AMO_JWT_SECRET" \
             --approval-timeout=300000 || {
-            echo "::error::Firefox signing failed. For AMO 403 responses, check that the configured AMO account can upload versions for moepans-checker@moepans.top."
+            echo "::error::Firefox signing failed after AMO accepted the configured credential. Check the upload error above."
             exit 1
           }
 
