@@ -143,15 +143,15 @@ jobs:
             console.log("Generated Firefox MV3 manifest for version", m.version);
           '
 
-      - name: Check Mozilla AMO credentials
+      - name: Check Mozilla AMO credentials and existing version
         id: amo_auth
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
           node --input-type=module <<'JS'
-          import { createHmac, randomUUID } from "node:crypto";
-          import { appendFileSync } from "node:fs";
+          import { createHash, createHmac, randomUUID } from "node:crypto";
+          import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
           const issuer = process.env.AMO_JWT_ISSUER.trim();
           const secret = process.env.AMO_JWT_SECRET.trim();
@@ -178,16 +178,22 @@ jobs:
           }
 
           const encode = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
-          const iat = Math.floor(Date.now() / 1000);
-          const body = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
-            iss: issuer, jti: randomUUID(), iat, exp: iat + 60,
-          })}`;
-          const signature = createHmac("sha256", secret).update(body).digest("base64url");
-          const response = await fetch("https://addons.mozilla.org/api/v5/accounts/profile/", {
-            headers: { Authorization: `JWT ${body}.${signature}`, Accept: "application/json" },
-            redirect: "error",
-            signal: AbortSignal.timeout(20_000),
-          }).catch(() => null);
+          const amoOrigin = "https://addons.mozilla.org";
+          function amoFetch(url, accept) {
+            if (new URL(url).origin !== amoOrigin) throw new Error("Unexpected Mozilla API origin");
+            const iat = Math.floor(Date.now() / 1000);
+            const body = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+              iss: issuer, jti: randomUUID(), iat, exp: iat + 60,
+            })}`;
+            const signature = createHmac("sha256", secret).update(body).digest("base64url");
+            return fetch(url, {
+              headers: { Authorization: `JWT ${body}.${signature}`, Accept: accept },
+              redirect: "manual",
+              signal: AbortSignal.timeout(20_000),
+            });
+          }
+
+          const response = await amoFetch(`${amoOrigin}/api/v5/accounts/profile/`, "application/json").catch(() => null);
           if (!response?.ok) {
             const data = await response?.json().catch(() => null);
             const knownCodes = new Set(["ERROR_INVALID_HEADER", "ERROR_SIGNATURE_EXPIRED",
@@ -200,12 +206,45 @@ jobs:
             process.exit(1);
           }
           console.log("Mozilla AMO accepted the configured credential.");
-          appendFileSync(process.env.GITHUB_OUTPUT, "authenticated=true\n");
+          const manifest = JSON.parse(readFileSync("dist/firefox/manifest.json", "utf8"));
+          const id = encodeURIComponent(manifest.browser_specific_settings.gecko.id);
+          const version = encodeURIComponent(manifest.version);
+          const versionResponse = await amoFetch(
+            `${amoOrigin}/api/v5/addons/addon/${id}/versions/${version}/`, "application/json"
+          );
+          if (versionResponse.status === 404) {
+            appendFileSync(process.env.GITHUB_OUTPUT, "needs_signing=true\n");
+            process.exit(0);
+          }
+          if (!versionResponse.ok) throw new Error(`AMO version lookup failed: HTTP ${versionResponse.status}`);
+
+          const existing = await versionResponse.json();
+          if (existing.version !== manifest.version || existing.is_disabled || existing.file?.status !== "public") {
+            throw new Error("This version already exists on AMO but is not approved and available. Check its status in Developer Hub.");
+          }
+          const file = existing.file;
+          if (!file.url || !/^sha256:[0-9a-f]{64}$/i.test(file.hash)) {
+            throw new Error("AMO did not provide a downloadable file and checksum for this version.");
+          }
+
+          let download = await amoFetch(file.url, "application/x-xpinstall");
+          if ([301, 302, 303, 307, 308].includes(download.status)) {
+            const destination = new URL(download.headers.get("location"), file.url);
+            if (destination.protocol !== "https:") throw new Error("AMO download did not redirect to HTTPS");
+            download = await fetch(destination, { signal: AbortSignal.timeout(20_000) });
+          }
+          if (!download.ok) throw new Error(`AMO XPI download failed: HTTP ${download.status}`);
+          const bytes = Buffer.from(await download.arrayBuffer());
+          const hash = "sha256:" + createHash("sha256").update(bytes).digest("hex");
+          if (hash !== file.hash.toLowerCase()) throw new Error("AMO XPI checksum mismatch");
+          writeFileSync("dist/moepans-checker-firefox.xpi", bytes);
+          console.log("Downloaded the already approved Firefox XPI from Mozilla.");
+          appendFileSync(process.env.GITHUB_OUTPUT, "reused_xpi=true\n");
           JS
 
       - name: Sign Firefox XPI via Mozilla AMO (unlisted)
         id: firefox_sign
-        if: steps.amo_auth.outputs.authenticated == 'true'
+        if: steps.amo_auth.outputs.needs_signing == 'true'
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
@@ -234,8 +273,32 @@ jobs:
           echo "has_xpi=true" >> "$GITHUB_OUTPUT"
           ls -lh "${GITHUB_WORKSPACE}/dist/"
 
+      - name: Verify the signed Firefox package
+        if: steps.amo_auth.outputs.reused_xpi == 'true' || steps.firefox_sign.outputs.has_xpi == 'true'
+        run: |
+          python3 - <<'PY_VERIFY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import json
+
+          staged = Path("dist/firefox")
+          with ZipFile("dist/moepans-checker-firefox.xpi") as xpi:
+              names = {item.filename for item in xpi.infolist() if not item.is_dir()}
+              if not {"META-INF/mozilla.rsa", "META-INF/mozilla.sf"} <= names:
+                  raise SystemExit("Missing Mozilla signature files")
+              expected = {p.relative_to(staged).as_posix(): p for p in staged.rglob("*") if p.is_file()}
+              if {name for name in names if not name.startswith("META-INF/")} != set(expected):
+                  raise SystemExit("Signed Firefox package has a different file list")
+              for name, path in expected.items():
+                  actual = xpi.read(name)
+                  original = path.read_bytes()
+                  matches = json.loads(actual) == json.loads(original) if name == "manifest.json" else actual == original
+                  if not matches:
+                      raise SystemExit(f"Signed Firefox package does not match this release: {name}")
+          PY_VERIFY
+
       - name: Upload signed Firefox asset
-        if: steps.firefox_sign.outputs.has_xpi == 'true'
+        if: steps.amo_auth.outputs.reused_xpi == 'true' || steps.firefox_sign.outputs.has_xpi == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build-and-release.outputs.version }}
