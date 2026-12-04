@@ -41,7 +41,10 @@
 前往 [GitHub Releases](https://github.com/MoePans/moepans-checker/releases/) 下载已通过 Mozilla AMO 签名的 `moepans-checker-firefox.xpi`：
 
 1. 将 `.xpi` 文件直接拖入 Firefox 浏览器窗口并确认安装（或打开 `about:addons` → 点击右上角齿轮 →「从文件安装附加组件」）。
+
 2. 安装后点击工具栏中的 **MoePans 测活助手** 图标，若顶部出现黄色提示栏，点击 **「一键授权」** 放行站点与网盘测活权限即可使用。
+
+如果 Release 里暂时只有 Chrome 文件，检查 Actions 的 **Sign and publish Firefox** 作业。若 AMO 返回 `403 Forbidden`，请在 [Mozilla Add-on Developer Hub](https://addons.mozilla.org/developers/) 确认对应账号可以为 `moepans-checker@moepans.top` 上传新版本。必要时，用有权限的账号更新 GitHub 的 `AMO_JWT_ISSUER` 和 `AMO_JWT_SECRET`，然后重新运行失败的 Firefox 作业。
 
 ## 隐私与安全边界
 
