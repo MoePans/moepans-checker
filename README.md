@@ -1,4 +1,4 @@
-# MoePans 测活助手 (`moepans-checker` v1.2.20)
+# MoePans 测活助手 (`moepans-checker` v1.2.21)
 
 面向 MoePans 站点的轻量级浏览器扩展（Manifest V3），用于通过**双轨众包测活**协助站长自动识别失效网盘分享、采集多级目录结构、估算真实文件总大小并提取分享者昵称。
 

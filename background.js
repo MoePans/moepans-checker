@@ -129,6 +129,15 @@ function getShareSession(pan, shareUrl) {
 }
 
 // 通用多级目录递归采样器（最多展开 4 层、最多 12 次子目录请求、展示最多 80 项；文件大小全量累加不截断，记录 node_id/expanded/truncated）
+// Empty previews qualify only after a successful, complete directory listing.
+function withConfirmedEmpty(report, rootComplete) {
+  if (rootComplete && !report.treeTruncated && !report.totalSize &&
+      report.fileTree.every((node) => node.is_dir === true && node.expanded === true && !node.has_more)) {
+    return { ...report, result: "dead", rawCode: "confirmed_empty_share", message: "分享目录已核查完毕，没有可用文件" };
+  }
+  return report;
+}
+
 async function collectMultiLevelTree(rootItems, fetchChildrenFn, maxDepth = 4, maxSubReqs = 12, maxItems = 80) {
   const result = [];
   const queue = [];
@@ -143,14 +152,14 @@ async function collectMultiLevelTree(rootItems, fetchChildrenFn, maxDepth = 4, m
 
   for (const raw of (rootItems || [])) {
     const nm = String(raw.name || "").trim();
-    if (!nm) continue;
+    if (!nm) { skippedAny = true; continue; }
     const isDir = Boolean(raw.is_dir);
     const sz = isDir ? 0 : (Number(raw.size || 0) || 0);
     totalSize += sz;
 
     const rid = raw.id ? String(raw.id) : "";
     if (isDir) {
-      if (rid && seenDirIds.has(rid)) continue;
+      if (rid && seenDirIds.has(rid)) { skippedAny = true; continue; }
       if (rootDirCount >= MAX_SUBDIRS_PER_PARENT && maxDepth > 0) {
         skippedAny = true;
         continue;
@@ -184,11 +193,13 @@ async function collectMultiLevelTree(rootItems, fetchChildrenFn, maxDepth = 4, m
     const cur = queue.shift();
     if (!cur || cur.depth > maxDepth) continue;
     subReqs++;
-    let kids = [];
+    let kids;
     try {
       kids = await fetchChildrenFn(cur.id);
-    } catch {
-      kids = [];
+    } catch {}
+    if (!Array.isArray(kids)) {
+      skippedAny = true;
+      continue;
     }
     const parentNode = nodeByPath.get(cur.parentPath);
     if (parentNode) {
@@ -204,14 +215,14 @@ async function collectMultiLevelTree(rootItems, fetchChildrenFn, maxDepth = 4, m
     let dirAdded = 0;
     for (const raw of (kids || [])) {
       const nm = String(raw.name || "").trim();
-      if (!nm) continue;
+      if (!nm) { skippedAny = true; continue; }
       const isDir = Boolean(raw.is_dir);
       const sz = isDir ? 0 : (Number(raw.size || 0) || 0);
       totalSize += sz;
 
       const kidId = raw.id ? String(raw.id) : "";
       if (isDir) {
-        if (kidId && seenDirIds.has(kidId)) continue;
+        if (kidId && seenDirIds.has(kidId)) { skippedAny = true; continue; }
         if (cur.depth < maxDepth && dirAdded >= MAX_SUBDIRS_PER_PARENT) {
           skippedAny = true;
           if (parentNode) { parentNode.has_more = true; parentNode.next_page = 2; }
@@ -348,8 +359,8 @@ async function checkQuarkOrUc(apiBase, prCode, shareId, passcode = "", shareUrl 
       return { result: "dead", rawCode: "share_expired", httpStatus: dHttp, requestUrl: detailUrl, message: "分享已失效或过期" };
     }
     const list = Array.isArray(dData?.data?.list) ? dData.data.list : [];
-    if (list.length === 0) {
-      return { result: "dead", rawCode: "empty_list", httpStatus: dHttp, requestUrl: detailUrl, message: "分享文件列表为空或已失效" };
+    if (!Array.isArray(dData?.data?.list)) {
+      return { result: "uncertain", rawCode: "missing_list", httpStatus: dHttp, requestUrl: detailUrl, message: "网盘未返回文件列表" };
     }
     const rootRaw = list.slice(0, 100).map((it) => ({
       id: String(it?.fid || ""),
@@ -361,19 +372,20 @@ async function checkQuarkOrUc(apiBase, prCode, shareId, passcode = "", shareUrl 
     const { fileTree, totalSize: calcSize, truncated: treeTruncated } = await collectMultiLevelTree(rootRaw, async (fid) => {
       const subQs = new URLSearchParams({
         pr: prCode, fr: "pc", uc_param_str: "", pwd_id: shareId, stoken, pdir_fid: fid,
-        force: "0", _page: "1", _size: "20", _fetch_banner: "0", _fetch_share: "0", _fetch_total: "0"
+        force: "0", _page: "1", _size: "20", _fetch_banner: "0", _fetch_share: "0", _fetch_total: "1"
       });
       const r = await fetchWithTimeout(`${apiBase}/1/clouddrive/share/sharepage/detail?${subQs.toString()}`, {
         headers: { "Accept": "application/json, text/plain, */*" }
       });
-      if (!r.ok) return [];
+      if (!r.ok) return null;
       const j = await r.json().catch(() => null);
+        if (j?.code === undefined || Number(j.code) !== 0 || !Array.isArray(j?.data?.list) || Number(j?.metadata?._total || 0) > j.data.list.length) return null;
       const arr = Array.isArray(j?.data?.list) ? j.data.list : [];
       return arr.map((it) => ({ id: String(it?.fid || ""), name: it?.file_name, is_dir: Boolean(it?.dir), size: Number(it?.size || 0) }));
     });
     const totalSize = Number(shareMeta.size || 0) || calcSize;
     const shareAuthor = String(shareMeta?.author?.nickname || dData?.data?.author?.nickname || data?.data?.author?.nickname || "").trim();
-    return { result: "ok", rawCode: "0", httpStatus: dHttp, requestUrl: detailUrl, message: `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)`, fileTree, totalSize, treeTruncated, shareAuthor };
+    return withConfirmedEmpty({ result: "ok", rawCode: "0", httpStatus: dHttp, requestUrl: detailUrl, message: `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)`, fileTree, totalSize, treeTruncated, shareAuthor }, dHttp >= 200 && dHttp < 300 && Array.isArray(dData?.data?.list) && list.length === rootRaw.length && list.length < 100 && Number(dData?.metadata?._total || 0) <= list.length);
   } catch (err) {
     return { result: "uncertain", rawCode: "network", httpStatus: 0, requestUrl: tokenUrl, message: `请求异常: ${err?.message || "超时"}` };
   }
@@ -472,7 +484,7 @@ async function checkAliyun(shareId, shareCode = "", shareUrl = "") {
       }
       const items = Array.isArray(listData?.items) ? listData.items : [];
       const validItems = items.filter((it) => Number(it?.punish_flag || 0) !== 2 && String(it?.status || "").toLowerCase() !== "trashed");
-      if (validItems.length === 0) {
+      if (items.length > 0 && validItems.length === 0) {
         return { result: "dead", rawCode: items.length > 0 ? "punished" : "empty_root", httpStatus: listHttp, requestUrl: listUrl, message: items.length > 0 ? "分享文件已被违规屏蔽" : "分享目录为空或源文件已删除" };
       }
       const rootRaw = validItems.slice(0, 100).map((it) => ({
@@ -489,16 +501,17 @@ async function checkAliyun(shareId, shareCode = "", shareUrl = "") {
           headers: { "Content-Type": "application/json", "x-share-token": tokData.share_token },
           body: JSON.stringify({ share_id: shareId, parent_file_id: parentFid, limit: 20 })
         });
-        if (!r.ok) return [];
+        if (!r.ok) return null;
         const j = await r.json().catch(() => null);
         if (j?.next_marker) aliMarkers[parentFid] = String(j.next_marker);
+        if (!Array.isArray(j?.items) || Boolean(j?.next_marker)) return null;
         const arr = Array.isArray(j?.items) ? j.items : [];
         return arr.filter((it) => Number(it?.punish_flag || 0) !== 2).map((it) => ({
           id: String(it?.file_id || ""), name: it?.name, is_dir: String(it?.type || "").toLowerCase() === "folder", size: Number(it?.size || 0)
         }));
       });
       const shareAuthor = String(data?.creator_name || data?.creator_id || "").trim();
-      return { result: "ok", rawCode: "200", httpStatus: listHttp, requestUrl: listUrl, message: `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)`, fileTree, totalSize, treeTruncated, shareAuthor };
+      return withConfirmedEmpty({ result: "ok", rawCode: "200", httpStatus: listHttp, requestUrl: listUrl, message: `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)`, fileTree, totalSize, treeTruncated, shareAuthor }, listHttp >= 200 && listHttp < 300 && Array.isArray(listData?.items) && items.length === rootRaw.length && items.length < 100 && !listData.next_marker);
     }
     const tCode = String(tokData?.code || `http_${tokHttp}`);
     const tMsg = String(tokData?.message || "");
@@ -758,13 +771,14 @@ async function checkPan123(shareId, shareCode = "", shareUrl = "") {
         const r = await fetchWithTimeout(`https://yun.123pan.com/b/api/share/get?${subQs.toString()}`, {
           headers: { "Accept": "application/json, text/plain, */*", "Platform": "web" }
         });
-        if (!r.ok) return [];
+        if (!r.ok) return null;
         const j = await r.json().catch(() => null);
+        if (j?.code === undefined || ![0, 200].includes(Number(j.code)) || !Array.isArray(j?.data?.InfoList) || Number(j.data.Total || j.data.total || 0) > j.data.InfoList.length) return null;
         const arr = Array.isArray(j?.data?.InfoList) ? j.data.InfoList : [];
         return arr.map((it) => ({ id: String(it?.FileId || ""), name: it?.FileName, is_dir: Number(it?.Type) === 1, size: Number(it?.Size || 0) }));
       });
       const shareAuthor = String(data?.data?.ShareUser || data?.data?.UserName || "").trim();
-      return { result: "ok", rawCode: String(code), httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor };
+      return withConfirmedEmpty({ result: "ok", rawCode: String(code), httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor }, res.ok && Array.isArray(data?.data?.InfoList) && infoList.length === rootRaw.length && infoList.length < 100 && Number(data.data.Total || data.data.total || 0) <= infoList.length);
     }
     if (code === 5113 || /提取码|密码/.test(msg)) {
       return { result: "ok", rawCode: String(code), httpStatus, requestUrl: reqUrl, message: "链接有效(需提取码)" };
@@ -815,14 +829,15 @@ async function checkPan115(shareId, shareCode = "", shareUrl = "") {
         const r = await fetchWithTimeout(`https://webapi.115.com/share/snap?${subQs.toString()}`, {
           headers: { "Accept": "application/json, text/javascript, */*; q=0.01" }
         });
-        if (!r.ok) return [];
+        if (!r.ok) return null;
         const j = await r.json().catch(() => null);
+        if (!j?.state || !Array.isArray(j?.data?.list) || Number(j.data.count || 0) > j.data.list.length) return null;
         const arr = Array.isArray(j?.data?.list) ? j.data.list : [];
         return arr.map((it) => ({ id: String(it?.cid || ""), name: it?.n, is_dir: !it?.fid && Boolean(it?.cid), size: Number(it?.s || 0) }));
       });
       const totalSize = Number(data?.data?.shareinfo?.file_size || 0) || calcSize;
       const shareAuthor = String(data?.data?.userinfo?.user_name || "").trim();
-      return { result: "ok", rawCode: "200", httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor };
+      return withConfirmedEmpty({ result: "ok", rawCode: "200", httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor }, res.ok && Array.isArray(data.data.list) && list.length === rootRaw.length && list.length < 100 && Number(data.data.count || 0) <= list.length);
     }
     const errMsg = String(data?.error || data?.message || "");
     const errno = String(data?.errno || "");
@@ -924,21 +939,22 @@ async function checkMobile139(shareUrl, shareCode = "") {
     };
 
     const rootRaw = mapItems(data);
-    if (rootRaw.length === 0 && !data.lkName) {
-      return { result: "dead", rawCode: "empty_share", httpStatus, requestUrl: apiUrl, message: "分享文件列表为空或已失效" };
-    }
+    const completePage = (d, mapped) => Array.isArray(d?.caLst) && Array.isArray(d?.coLst) &&
+      d.caLst.length + d.coLst.length === mapped.length && mapped.length < 20 &&
+      !d.hasMore && Number(d.totalCount || d.pageInfo?.totalCount || 0) <= mapped.length;
 
     setShareSession("mobile", shareUrl, { linkId, pwd });
     const { fileTree, totalSize, truncated: treeTruncated } = await collectMultiLevelTree(rootRaw, async (caId) => {
-      if (!caId) return [];
+      if (!caId) return null;
       const r = await fetchPage(caId);
-      if (!r.ok) return [];
+      if (!r.ok) return null;
       const j = await r.json().catch(() => null);
-      if (!j || String(j.resultCode ?? "") !== "0") return [];
-      return mapItems(j.data || {});
+      if (!j || String(j.resultCode ?? "") !== "0") return null;
+      const mapped = mapItems(j.data);
+      return completePage(j.data, mapped) ? mapped : null;
     });
 
-    return {
+    return withConfirmedEmpty({
       result: "ok",
       rawCode: "0",
       httpStatus,
@@ -948,7 +964,7 @@ async function checkMobile139(shareUrl, shareCode = "") {
       totalSize,
       treeTruncated,
       shareAuthor
-    };
+    }, res.ok && completePage(data, rootRaw));
   } catch (err) {
     return { result: "uncertain", rawCode: "network", httpStatus: 0, requestUrl: apiUrl, message: `请求异常: ${err?.message || "超时"}` };
   }
@@ -1236,14 +1252,15 @@ async function checkXunlei(shareId, passCode = "", shareUrl = "") {
         };
         if (detailCap) hdrs["x-captcha-token"] = detailCap;
         const r = await fetchWithTimeout(`https://api-pan.xunlei.com/drive/v1/share/detail?${subQs.toString()}`, { method: "GET", headers: hdrs });
-        if (!r.ok) return [];
+        if (!r.ok) return null;
         const j = await r.json().catch(() => null);
         if (j?.next_page_token) xlPageTokens[parentId] = String(j.next_page_token);
+        if (!Array.isArray(j?.files) || Boolean(j?.next_page_token)) return null;
         const arr = Array.isArray(j?.files) ? j.files : [];
         return arr.map((it) => ({ id: String(it?.id || ""), name: it?.name, is_dir: String(it?.kind || "").includes("folder"), size: Number(it?.size || 0) }));
       });
       const shareAuthor = String(data?.user_info?.nick_name || data?.user_info?.name || data?.user_info?.nickname || data?.share?.nick_name || "").trim();
-      return { result: "ok", rawCode: stStr || "200", httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor };
+      return withConfirmedEmpty({ result: "ok", rawCode: stStr || "200", httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor }, res.ok && Array.isArray(data?.files) && files.length === rootRaw.length && files.length < 100 && !data.next_page_token);
     }
     return { result: "uncertain", rawCode: stStr || "unknown", httpStatus, requestUrl: reqUrl, message: stText || "迅雷返回状态不明确" };
   } catch (err) {
@@ -1375,7 +1392,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
     }
 
     const list = Array.isArray(data.list) ? data.list : [];
-    if (list.length === 0) {
+    if (!Array.isArray(data.list)) {
       return fallbackHtml();
     }
 
@@ -1390,7 +1407,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
 
     setShareSession("baidu", shareUrl, { surl, uk, shareid, sekey });
     const { fileTree, totalSize, truncated: treeTruncated } = await collectMultiLevelTree(rootRaw, async (dirPath) => {
-      if (!dirPath || !dirPath.startsWith("/")) return [];
+      if (!dirPath || !dirPath.startsWith("/")) return null;
       const querySub = async (targetDir) => {
         const subParams = (uk && shareid)
           ? { uk, shareid, dir: targetDir }
@@ -1404,7 +1421,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
       if ((!j || Number(j.errno) !== 0) && uk && dirPath.startsWith("/sharelink0-")) {
         j = await querySub(dirPath.replace(/^\/sharelink0-/, `/sharelink${uk}-`));
       }
-      if (!j || Number(j.errno) !== 0) return [];
+      if (!j || Number(j.errno) !== 0 || !Array.isArray(j.list) || j.has_more || Number(j.total || 0) > j.list.length) return null;
       const arr = Array.isArray(j.list) ? j.list : [];
       return arr.map((it) => ({
         id: String(it?.path || it?.fs_id || ""),
@@ -1415,7 +1432,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
     });
 
     const shareAuthor = String(data.uname || data.user?.uname || "").trim();
-    return {
+    return withConfirmedEmpty({
       result: "ok",
       rawCode: "0",
       httpStatus,
@@ -1425,7 +1442,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
       totalSize,
       treeTruncated,
       shareAuthor
-    };
+    }, res.ok && list.length === rootRaw.length && list.length < 20 && !data.has_more && Number(data.total || 0) <= list.length);
   } catch {
     return fallbackHtml();
   }
@@ -1515,8 +1532,8 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
       return { result: "dead", rawCode: `status_${shareStatus}`, httpStatus: sumRes.status, requestUrl: reqUrl, message: `分享已失效(status=${shareStatus})` };
     }
     const totalNum = data.totalFileNum !== undefined ? Number(data.totalFileNum) : null;
-    if (totalNum !== null && totalNum <= 0) {
-      return { result: "dead", rawCode: "empty_share", httpStatus: sumRes.status, requestUrl: reqUrl, message: "分享文件列表为空" };
+    if (sumRes.ok && data.totalFileNum !== "" && data.totalFileNum !== null && totalNum === 0) {
+      return { result: "dead", rawCode: "confirmed_empty_share", httpStatus: sumRes.status, requestUrl: reqUrl, message: "分享文件列表为空" };
     }
 
     const shareAuthor = String(data.nickName || data.nickname || "").trim();
@@ -1572,8 +1589,11 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
             body: JSON.stringify(listBody)
           });
           const lj = await lr.json().catch(() => null);
-          const ldata = lj?.data || {};
-          const items = Array.isArray(ldata.list) ? ldata.list : [];
+          const ldata = lj?.data;
+          if (!lr.ok || !Array.isArray(ldata?.list) || ![0, 200].includes(Number(lj?.code))) {
+            throw new Error("分享目录未完整读取");
+          }
+          const items = ldata.list;
           const hasMoreFlag = ldata.hasMore !== undefined
             ? Boolean(ldata.hasMore)
             : (items.length >= 20 && Boolean(ldata.cursor || ldata.nextCursor));
@@ -1587,7 +1607,11 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
           }
 
           pageIdx += 1;
-          if (!hasMoreFlag || nextCursor === null || nextCursor === "" || items.length < 20) break;
+          if (!hasMoreFlag) break;
+          if (nextCursor === null || nextCursor === "") {
+            treeTruncated = true;
+            break;
+          }
           cursor = nextCursor;
           if (fileTree.length + pageItems.length + 20 > MAX_ITEMS || pageIdx >= 4) {
             morePagesLeft = true;
@@ -1608,7 +1632,7 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
             break;
           }
           const fname = String(it?.fileName || it?.name || "").trim();
-          if (!fname) continue;
+          if (!fname) { treeTruncated = true; continue; }
           const fid = String(it?.fileId || it?.id || "");
           const isDir = (it?.resType !== undefined && it?.resType !== null)
             ? Number(it.resType) === 2
@@ -1638,10 +1662,10 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
 
       try {
         await walkDir("", "", 0);
-      } catch {}
+      } catch { treeTruncated = true; }
     }
 
-    return {
+    return withConfirmedEmpty({
       result: "ok",
       rawCode: "ok",
       httpStatus: sumRes.status,
@@ -1652,7 +1676,7 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
       sizeExact: summarySize > 0,
       treeTruncated: Boolean(treeTruncated || (totalNum && totalNum > fileTree.length)),
       shareAuthor
-    };
+    }, Boolean(accessToken) && (totalNum === null || totalNum <= fileTree.length));
   } catch (err) {
     return { result: "uncertain", rawCode: "network_error", httpStatus: 0, requestUrl: reqUrl, message: `光鸭请求异常: ${err?.message || "超时"}` };
   }
