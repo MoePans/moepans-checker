@@ -287,8 +287,11 @@ jobs:
               if not {"META-INF/mozilla.rsa", "META-INF/mozilla.sf"} <= names:
                   raise SystemExit("Missing Mozilla signature files")
               expected = {p.relative_to(staged).as_posix(): p for p in staged.rglob("*") if p.is_file()}
-              if {name for name in names if not name.startswith("META-INF/")} != set(expected):
-                  raise SystemExit("Signed Firefox package has a different file list")
+              payload_names = {name for name in names if not name.startswith("META-INF/")}
+              missing = sorted(set(expected) - payload_names)
+              extra = sorted(payload_names - set(expected))
+              if missing or extra:
+                  raise SystemExit(f"Signed Firefox package file list differs. Missing: {missing}; unexpected: {extra}")
               for name, path in expected.items():
                   actual = xpi.read(name)
                   original = path.read_bytes()
