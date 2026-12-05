@@ -53,7 +53,14 @@ async function bumpStat(key) {
   await chrome.storage.local.set({ stats: cfg.stats });
 }
 
-async function appendLog(entry) {
+let logWrite = Promise.resolve();
+
+function appendLog(entry) {
+  logWrite = logWrite.then(() => writeLog(entry));
+  return logWrite;
+}
+
+async function writeLog(entry) {
   try {
     const data = await chrome.storage.local.get(["logs"]);
     const logs = Array.isArray(data.logs) ? data.logs : [];
@@ -63,7 +70,9 @@ async function appendLog(entry) {
     logs.unshift({
       time: timeStr,
       iso: now.toISOString(),
-      ...entry
+      ...entry,
+      shareUrl: String(entry.shareUrl || "").split(/[?#]/)[0],
+      requestUrl: String(entry.requestUrl || "").split(/[?#]/)[0]
     });
     if (logs.length > MAX_LOGS) logs.length = MAX_LOGS;
     await chrome.storage.local.set({ logs });
@@ -304,7 +313,7 @@ async function checkQuarkOrUc(apiBase, prCode, shareId, passcode = "", shareUrl 
     if (code === 41008) {
       return { result: "ok", rawCode: "41008", httpStatus, requestUrl: tokenUrl, message: "链接有效(需提取码)" };
     }
-    if ([41002, 41004, 41005, 41010, 41011, 41012].includes(code) || (typeof data.message === "string" && /失效|取消|不存在|过期|删除|不可访问|违规/.test(data.message))) {
+    if ([41002, 41004, 41005, 41010, 41011, 41012, 41031].includes(code) || (typeof data.message === "string" && /失效|取消|不存在|过期|删除|不可访问|违规/.test(data.message))) {
       return { result: "dead", rawCode: String(code), httpStatus, requestUrl: tokenUrl, message: data.message || "分享已失效或取消" };
     }
     if (code !== 0) {
@@ -348,7 +357,7 @@ async function checkQuarkOrUc(apiBase, prCode, shareId, passcode = "", shareUrl 
     }
     const dCode = Number(dData.code);
     const dMsg = String(dData.message || "");
-    if ([41002, 41004, 41005, 41010, 41011, 41012].includes(dCode) || /失效|取消|不存在|过期|删除|不可访问|违规/.test(dMsg)) {
+    if ([41002, 41004, 41005, 41010, 41011, 41012, 41031].includes(dCode) || /失效|取消|不存在|过期|删除|不可访问|违规/.test(dMsg)) {
       return { result: "dead", rawCode: String(dCode), httpStatus: dHttp, requestUrl: detailUrl, message: dMsg || "分享已失效或不可访问" };
     }
     if (dCode !== 0) {
@@ -1787,7 +1796,7 @@ async function runTasksWithLimit(origin, tasks, tabId) {
               slug: task.slug,
               alive_status: "unknown",
               check_result: checkRes.result,
-              check_message: checkRes.message || (serverRes?.reason || "上报未受理")
+              check_message: serverRes?.reason || "上报未受理"
             };
         chrome.tabs.sendMessage(tabId, {
           action: "MOEPANS_STATUS_UPDATED",
@@ -2129,6 +2138,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       pendingVisits.set(norm, {
         origin: msg.origin,
         slug: msg.slug,
+        tabId: sender?.tab?.id,
         panType: msg.panType || "",
         ts: Date.now()
       });
@@ -2270,6 +2280,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         serverStatus: serverRes?.alive_status || serverRes?.reason || ""
       });
 
+      if (serverRes?.accepted && Number.isInteger(visit.tabId)) {
+        chrome.tabs.sendMessage(visit.tabId, {
+          action: "MOEPANS_STATUS_UPDATED",
+          payload: { ...serverRes, check_result: msg.result, check_message: msg.message || "" }
+        }).catch(() => {});
+      }
       sendResponse({ reported: Boolean(serverRes?.accepted), serverRes });
     })();
     return true;
