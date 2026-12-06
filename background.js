@@ -23,7 +23,12 @@ const VISIT_TTL_MS = 5 * 60 * 1000;
 function normalizeUrl(raw) {
   try {
     const u = new URL(String(raw || "").trim());
-    return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+    const host = u.hostname.toLowerCase();
+    if (host.endsWith(".139.com")) {
+      const id = extractShareId("mobile", u.href);
+      if (id) return `yun.139.com/shareweb/#/w/i/${id}`;
+    }
+    return `${host}${u.pathname.replace(/\/+$/, "")}`;
   } catch {
     return String(raw || "").split("?")[0].replace(/\/+$/, "").toLowerCase();
   }
@@ -85,6 +90,11 @@ function extractShareId(panType, shareUrl) {
   try {
     const u = new URL(raw);
     const p = u.pathname;
+    if (panType === "mobile" || panType === "139") {
+      const route = raw.match(/\/w\/i\/([A-Za-z0-9_-]+)|\/share\/([A-Za-z0-9_-]+)/i);
+      return route?.[1] || route?.[2] || u.searchParams.get("linkID") || u.searchParams.get("linkId") ||
+        (p === "/m/i" ? u.search.slice(1).split("&")[0] : "");
+    }
     if (panType === "tianyi") {
       const qCode = u.searchParams.get("code");
       if (qCode) return qCode;
@@ -894,15 +904,12 @@ async function checkPan115(shareId, shareCode = "", shareUrl = "") {
 
 async function checkMobile139(shareUrl, shareCode = "") {
   const raw = String(shareUrl || "").trim();
-  let linkId = "";
+  const linkId = extractShareId("mobile", raw);
   let pwd = (shareCode || "").trim();
-  const mId = raw.match(/\/w\/i\/([A-Za-z0-9_-]+)|\/share\/([A-Za-z0-9_-]+)/i);
-  if (mId) linkId = mId[1] || mId[2] || "";
-  if (!linkId) {
+  if (!pwd) {
     try {
       const u = new URL(raw);
-      linkId = (u.searchParams.get("linkID") || u.searchParams.get("linkId") || "").trim();
-      if (!pwd) pwd = (u.searchParams.get("pwd") || u.searchParams.get("passwd") || "").trim();
+      pwd = (u.searchParams.get("pwd") || u.searchParams.get("passwd") || "").trim();
     } catch {}
   }
   if (!linkId) {
@@ -922,7 +929,7 @@ async function checkMobile139(shareUrl, shareCode = "") {
         coLstSortType: 0,
         caLstSortType: 0,
         sorts: [{ sortDirection: 0, sortType: 1 }],
-        pageInfo: { pageSize: 20, pageNum: 1 }
+        bNum: 1, eNum: 20, pageInfo: { pageSize: 20, pageNum: 1 }
       }
     };
     return fetchWithTimeout(apiUrl, {
@@ -980,7 +987,7 @@ async function checkMobile139(shareUrl, shareCode = "") {
     const rootRaw = mapItems(data);
     const completePage = (d, mapped) => Array.isArray(d?.caLst) && Array.isArray(d?.coLst) &&
       d.caLst.length + d.coLst.length === mapped.length && mapped.length < 20 &&
-      !d.hasMore && Number(d.totalCount || d.pageInfo?.totalCount || 0) <= mapped.length;
+      !d.hasMore && !d.nextPageCursor && Number(d.totalCount || d.pageInfo?.totalCount || 0) <= mapped.length;
 
     setShareSession("mobile", shareUrl, { linkId, pwd });
     const { fileTree, totalSize, truncated: treeTruncated } = await collectMultiLevelTree(rootRaw, async (caId) => {
@@ -2001,8 +2008,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
     } else if (pan === "mobile" || pan === "139") {
       let sess = getShareSession("mobile", shareUrl);
       if (!sess?.linkId) {
-        const mId = String(shareUrl || "").match(/\/w\/i\/([A-Za-z0-9_-]+)|\/share\/([A-Za-z0-9_-]+)/i);
-        const linkId = mId ? (mId[1] || mId[2] || "") : "";
+        const linkId = shareId;
         if (linkId) {
           sess = { linkId, pwd };
           setShareSession("mobile", shareUrl, sess);
@@ -2014,9 +2020,10 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         headers: { "Content-Type": "application/json", Accept: "application/json, text/plain, */*" },
         body: JSON.stringify({
           getOutLinkInfoReq: {
-            account: "", linkID: sess.linkId, passwd: sess.pwd || "", pCaID: fid,
+            account: "", linkID: sess.linkId, passwd: pwd || sess.pwd || "", pCaID: fid,
             caSrt: 0, coSrt: 0, coLstSortType: 0, caLstSortType: 0,
-            sorts: [{ sortDirection: 0, sortType: 1 }], pageInfo: { pageSize: 20, pageNum }
+            sorts: [{ sortDirection: 0, sortType: 1 }],
+            bNum: (pageNum - 1) * 100 + 1, eNum: pageNum * 100, pageInfo: { pageSize: 100, pageNum }
           }
         })
       });
@@ -2028,6 +2035,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         const dirs = (j.data.caLst || []).map((x) => ({ id: String(x?.caID || ""), name: String(x?.caName || "").trim(), is_dir: true, size: 0 }));
         const files = (j.data.coLst || []).map((x) => ({ id: String(x?.coID || ""), name: String(x?.coName || "").trim(), is_dir: false, size: Number(x?.coSize || 0) }));
         rawKids = [...dirs, ...files];
+        cursorHasMore = "nextPageCursor" in j.data ? Boolean(j.data.nextPageCursor) : rawKids.length === 100;
       }
     } else if (pan === "123" || pan === "pan123") {
       const qs = new URLSearchParams({
@@ -2224,20 +2232,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               children: res.children,
               added_size: res.addedSize,
               has_more: Boolean(res.hasMore),
-              next_page: Number(res.nextPage || 2)
+              next_page: Number(res.nextPage || 2),
+              mobile_range_paging: ["mobile", "139"].includes(String(msg.panType || "").toLowerCase())
             })
           });
           if (sRes.ok) serverData = await sRes.json().catch(() => null);
         } catch {}
       }
+      const saveError = {
+        tree_limit: "目录预览已达到 5000 项上限。",
+        tree_changed: "目录已更新，请重新打开资源后重试。"
+      }[serverData?.reason] || "";
       const payload = {
-        ok: Boolean(res.ok),
+        ok: Boolean(res.ok) && !saveError,
         slug: msg.slug || "",
         folderPath: msg.folderPath || "",
         requestId: msg.requestId,
         has_more: Boolean(res.hasMore),
         next_page: Number(res.nextPage || 2),
-        message: res.message || "",
+        message: saveError || res.message || "",
         children: res.children || [],
         file_tree: serverData?.accepted ? serverData.file_tree : null,
         file_size_desc: serverData?.accepted ? serverData.file_size_desc : "",
