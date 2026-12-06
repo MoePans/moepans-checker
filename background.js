@@ -605,7 +605,7 @@ async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
       rootFileId = String(info.fileId || "");
       shareMode = String(info.shareMode || (info.needAccessCode ? "1" : "3"));
       needAccessCode = Number(info.needAccessCode || 0);
-      shareAuthor = tianyiDisplayAuthor(info.creator?.userAccount || info.userAccount, info.creator?.nickName || info.creatorNickname || info.userName);
+      shareAuthor = tianyiDisplayAuthor(info.creator?.ownerAccount || info.creator?.userAccount || info.ownerAccount || info.userAccount, info.creator?.nickName || info.creatorNickname || info.userName);
     } else {
       const pick = (tag) => {
         const m = text.match(new RegExp(`<${tag}>([^<]*)</${tag}>`, "i"));
@@ -618,7 +618,7 @@ async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
       rootFileId = pick("fileId");
       needAccessCode = Number(pick("needAccessCode") || 0);
       shareMode = pick("shareMode") || (needAccessCode ? "1" : "3");
-      shareAuthor = tianyiDisplayAuthor(pick("userAccount"), pick("nickName") || pick("creatorNickname") || pick("userName"));
+      shareAuthor = tianyiDisplayAuthor(pick("ownerAccount") || pick("userAccount"), pick("nickName") || pick("creatorNickname") || pick("userName"));
     }
 
     if (needAccessCode === 1) {
