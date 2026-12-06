@@ -23,7 +23,7 @@
       window.postMessage(
         {
           type: "MOEPANS_EXTENSION_READY",
-          version: "1.2.13",
+          version: chrome.runtime.getManifest().version,
           passiveEnabled: Boolean(cfg.passiveEnabled),
           activeEnabled: Boolean(cfg.activeEnabled)
         },
@@ -60,6 +60,7 @@
         action: "EXPAND_FOLDER",
         origin: window.location.origin,
         slug: msg.slug,
+        requestId: msg.requestId,
         panType: msg.panType,
         shareUrl: msg.shareUrl,
         shareCode: msg.shareCode,
@@ -79,7 +80,7 @@
           window.postMessage(
             {
               type: "MOEPANS_EXTENSION_READY",
-              version: "1.2.13",
+              version: chrome.runtime.getManifest().version,
               passiveEnabled: Boolean(cfg.passiveEnabled),
               activeEnabled: Boolean(cfg.activeEnabled)
             },

@@ -393,7 +393,11 @@ async function checkQuarkOrUc(apiBase, prCode, shareId, passcode = "", shareUrl 
       return arr.map((it) => ({ id: String(it?.fid || ""), name: it?.file_name, is_dir: Boolean(it?.dir), size: Number(it?.size || 0) }));
     });
     const totalSize = Number(shareMeta.size || 0) || calcSize;
-    const shareAuthor = String(shareMeta?.author?.nickname || dData?.data?.author?.nickname || data?.data?.author?.nickname || "").trim();
+    const shareAuthor = String(
+      shareMeta.author?.nick_name || shareMeta.author?.nickname ||
+      dData.data?.author?.nick_name || dData.data?.author?.nickname ||
+      data.data?.author?.nick_name || data.data?.author?.nickname || ""
+    ).trim();
     return withConfirmedEmpty({ result: "ok", rawCode: "0", httpStatus: dHttp, requestUrl: detailUrl, message: `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)`, fileTree, totalSize, treeTruncated, shareAuthor }, dHttp >= 200 && dHttp < 300 && Array.isArray(dData?.data?.list) && list.length === rootRaw.length && list.length < 100 && Number(dData?.metadata?._total || 0) <= list.length);
   } catch (err) {
     return { result: "uncertain", rawCode: "network", httpStatus: 0, requestUrl: tokenUrl, message: `请求异常: ${err?.message || "超时"}` };
@@ -550,6 +554,14 @@ async function checkAliyun(shareId, shareCode = "", shareUrl = "") {
   }
 }
 
+function tianyiDisplayAuthor(account, nickname) {
+  const name = String(account || "").trim();
+  if (/^1\d{2}\*{3,}\d{4}@189\.cn$/i.test(name)) return name;
+  const phoneEmail = name.match(/^(1\d{2})\d{4}(\d{4})(@189\.cn)$/i);
+  if (phoneEmail) return phoneEmail[1] + "****" + phoneEmail[2] + phoneEmail[3];
+  return String(nickname || "").trim();
+}
+
 async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
   if (!shareId) return { result: "uncertain", rawCode: "no_id", httpStatus: 0, requestUrl: "", message: "未解析出分享码" };
   let accessCode = (shareCode || "").trim();
@@ -593,7 +605,7 @@ async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
       rootFileId = String(info.fileId || "");
       shareMode = String(info.shareMode || (info.needAccessCode ? "1" : "3"));
       needAccessCode = Number(info.needAccessCode || 0);
-      shareAuthor = String(info?.creator?.nickName || info?.creatorNickname || info?.userName || "").trim();
+      shareAuthor = tianyiDisplayAuthor(info.creator?.userAccount || info.userAccount, info.creator?.nickName || info.creatorNickname || info.userName);
     } else {
       const pick = (tag) => {
         const m = text.match(new RegExp(`<${tag}>([^<]*)</${tag}>`, "i"));
@@ -606,7 +618,7 @@ async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
       rootFileId = pick("fileId");
       needAccessCode = Number(pick("needAccessCode") || 0);
       shareMode = pick("shareMode") || (needAccessCode ? "1" : "3");
-      shareAuthor = pick("nickName") || pick("creatorNickname") || pick("userName");
+      shareAuthor = tianyiDisplayAuthor(pick("userAccount"), pick("nickName") || pick("creatorNickname") || pick("userName"));
     }
 
     if (needAccessCode === 1) {
@@ -723,6 +735,19 @@ async function checkTianyi(shareId, shareCode = "", shareUrl = "") {
   }
 }
 
+async function read123ShareAuthor(shareId) {
+  try {
+    const response = await fetchWithTimeout(`https://www.123865.com/gsb/s/${encodeURIComponent(shareId)}`, {
+      headers: { Accept: "application/json" }
+    }, 3500);
+    const payload = await response.json();
+    if (response.ok && Number(payload?.info?.code) === 0) {
+      return String(payload.info.data?.UserNickName || "").trim();
+    }
+  } catch {}
+  return "";
+}
+
 async function checkPan123(shareId, shareCode = "", shareUrl = "") {
   if (!shareId) return { result: "uncertain", rawCode: "no_id", httpStatus: 0, requestUrl: "", message: "未解析出123分享码" };
   let pwd = (shareCode || "").trim();
@@ -786,7 +811,12 @@ async function checkPan123(shareId, shareCode = "", shareUrl = "") {
         const arr = Array.isArray(j?.data?.InfoList) ? j.data.InfoList : [];
         return arr.map((it) => ({ id: String(it?.FileId || ""), name: it?.FileName, is_dir: Number(it?.Type) === 1, size: Number(it?.Size || 0) }));
       });
-      const shareAuthor = String(data?.data?.ShareUser || data?.data?.UserName || "").trim();
+      // The anonymous list may omit uploader metadata; never use the visitor's account.
+      const uploader = data?.data?.ShareUser;
+      const shareAuthor = String(
+        (typeof uploader === "string" ? uploader : uploader?.Nickname || uploader?.NickName) ||
+        data?.data?.ShareUserNickname || data?.data?.ShareUserName || ""
+      ).trim() || await read123ShareAuthor(shareId);
       return withConfirmedEmpty({ result: "ok", rawCode: String(code), httpStatus, requestUrl: reqUrl, message: fileTree.length ? `链接有效(${fileTree.length}${treeTruncated ? "+" : ""}项)` : "链接有效", fileTree, totalSize, treeTruncated, shareAuthor }, res.ok && Array.isArray(data?.data?.InfoList) && infoList.length === rootRaw.length && infoList.length < 100 && Number(data.data.Total || data.data.total || 0) <= infoList.length);
     }
     if (code === 5113 || /提取码|密码/.test(msg)) {
@@ -1277,6 +1307,11 @@ async function checkXunlei(shareId, passCode = "", shareUrl = "") {
   }
 }
 
+function readBaiduShareAuthor(html) {
+  const match = html.match(/"linkusername"\s*:\s*("(?:[^"\\]|\\.)*")/);
+  return match ? String(safeJsonParse(match[1]) || "").trim() : "";
+}
+
 async function checkBaidu(shareUrl, shareCode = "") {
   let surl = "";
   let pwd = (shareCode || "").trim();
@@ -1299,7 +1334,8 @@ async function checkBaidu(shareUrl, shareCode = "") {
   const fallbackHtml = () => checkHtmlPage(
     shareUrl,
     [/分享的文件已经被取消/, /此链接分享内容可能因为涉及侵权/, /啊哦，你来晚了/, /分享已过期/, /链接不存在/],
-    [/请输入提取码/, /yunData/, /share_title/, /提取文件/]
+    [/请输入提取码/, /yunData/, /share_title/, /提取文件/],
+    readBaiduShareAuthor
   );
 
   if (!surl) return fallbackHtml();
@@ -1440,7 +1476,16 @@ async function checkBaidu(shareUrl, shareCode = "") {
       }));
     });
 
-    const shareAuthor = String(data.uname || data.user?.uname || "").trim();
+    let shareAuthor = String(data.linkusername || data.uname || data.user?.uname || "").trim();
+    if (!shareAuthor) {
+      try {
+        const pageUrl = new URL(shareUrl);
+        if (pageUrl.protocol === "https:" && ["pan.baidu.com", "yun.baidu.com"].includes(pageUrl.hostname)) {
+          const page = await fetchWithTimeout(pageUrl.toString(), { redirect: "error" }, 3500);
+          if (page.ok) shareAuthor = readBaiduShareAuthor(await page.text());
+        }
+      } catch {}
+    }
     return withConfirmedEmpty({
       result: "ok",
       rawCode: "0",
@@ -1457,7 +1502,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
   }
 }
 
-async function checkHtmlPage(shareUrl, deadPatterns, alivePatterns) {
+async function checkHtmlPage(shareUrl, deadPatterns, alivePatterns, readAuthor) {
   try {
     const res = await fetchWithTimeout(shareUrl, { redirect: "follow" });
     const httpStatus = res.status;
@@ -1478,7 +1523,7 @@ async function checkHtmlPage(shareUrl, deadPatterns, alivePatterns) {
     }
     for (const pat of alivePatterns) {
       if (pat.test(html)) {
-        return { result: "ok", rawCode: "200", httpStatus, requestUrl: shareUrl, message: "链接有效" };
+        return { result: "ok", rawCode: "200", httpStatus, requestUrl: shareUrl, message: "链接有效", shareAuthor: readAuthor ? readAuthor(html) : "" };
       }
     }
     return { result: "uncertain", rawCode: "ambiguous", httpStatus, requestUrl: shareUrl, message: "页面特征不明确" };
@@ -1487,6 +1532,22 @@ async function checkHtmlPage(shareUrl, deadPatterns, alivePatterns) {
   }
 }
 
+
+function readGuangyaPage(response, payload, offset, pageSize) {
+  const data = payload?.data;
+  const success = payload?.msg === "success" || (payload?.code != null && [0, 200].includes(Number(payload.code)));
+  if (!response.ok || !success || !Array.isArray(data?.list)) {
+    throw new Error("光鸭未返回目录列表");
+  }
+  const cursor = data.nextCursor ?? data.cursor;
+  const nextOffset = Number(cursor);
+  const hasCursor = Number.isFinite(nextOffset) && nextOffset > offset;
+  const total = Number(data.total);
+  const hasMore = data.hasMore !== undefined ? Boolean(data.hasMore)
+    : Number.isFinite(total) ? offset + data.list.length < total
+    : data.list.length >= pageSize;
+  return { items: data.list, hasMore: hasMore && hasCursor && data.list.length > 0, nextOffset };
+}
 
 async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
   const sid = String(shareId || "").trim();
@@ -1565,11 +1626,11 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
     const fileTree = [];
     let walkedSize = 0;
     let treeTruncated = false;
+    let directoryRead = false;
 
     // 3. 递归拉取文件树（每页 20 项，支持 cursor 翻页与按需展开）
     if (accessToken) {
-      const cursors = {};
-      setShareSession("guangya", shareUrl, { shareId: sid, accessToken, cursors });
+      setShareSession("guangya", shareUrl, { shareId: sid, accessToken });
       const MAX_ITEMS = 80;
       const MAX_DEPTH = 4;
       const seenDirs = new Set();
@@ -1579,49 +1640,29 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
           treeTruncated = true;
           return;
         }
-        const dirKey = parentId || "__root__";
         if (parentId && seenDirs.has(parentId)) return;
         if (parentId) seenDirs.add(parentId);
 
-        let cursor = null;
+        let cursor = 0;
         let pageIdx = 0;
         const pageItems = [];
         let morePagesLeft = false;
 
         while (pageIdx < 4 && fileTree.length + pageItems.length + 20 <= MAX_ITEMS) {
-          const listBody = { accessToken, pageSize: 20 };
-          if (parentId) listBody.parentId = parentId;
-          if (cursor !== null && cursor !== "") listBody.cursor = cursor;
+          const listBody = { shareId: sid, accessToken, parentId, page: pageIdx, pageSize: 20 };
+          if (cursor > 0) listBody.cursor = cursor;
           const lr = await fetchWithTimeout("https://api.guangyapan.com/userres/v1/get_share_page_files_list", {
             method: "POST",
             headers: jsonHeaders,
             body: JSON.stringify(listBody)
           });
-          const lj = await lr.json().catch(() => null);
-          const ldata = lj?.data;
-          if (!lr.ok || !Array.isArray(ldata?.list) || ![0, 200].includes(Number(lj?.code))) {
-            throw new Error("分享目录未完整读取");
-          }
-          const items = ldata.list;
-          const hasMoreFlag = ldata.hasMore !== undefined
-            ? Boolean(ldata.hasMore)
-            : (items.length >= 20 && Boolean(ldata.cursor || ldata.nextCursor));
-          const nextCursor = ldata.cursor !== undefined && ldata.cursor !== null
-            ? ldata.cursor
-            : (ldata.nextCursor || null);
-          cursors[dirKey] = nextCursor;
-
-          for (const it of items) {
-            pageItems.push(it);
-          }
-
+          const lj = safeJsonParse(await lr.text());
+          const { items, hasMore, nextOffset } = readGuangyaPage(lr, lj, cursor, 20);
+          if (!parentId) directoryRead = true;
+          pageItems.push(...items);
           pageIdx += 1;
-          if (!hasMoreFlag) break;
-          if (nextCursor === null || nextCursor === "") {
-            treeTruncated = true;
-            break;
-          }
-          cursor = nextCursor;
+          if (!hasMore) break;
+          cursor = nextOffset;
           if (fileTree.length + pageItems.length + 20 > MAX_ITEMS || pageIdx >= 4) {
             morePagesLeft = true;
             treeTruncated = true;
@@ -1659,8 +1700,12 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
           if (isDir && fid) {
             if (expandedDirs < 15 && depth < MAX_DEPTH && fileTree.length + 20 <= MAX_ITEMS) {
               expandedDirs += 1;
-              node.expanded = true;
-              await walkDir(fid, fpath, depth + 1, node);
+              try {
+                await walkDir(fid, fpath, depth + 1, node);
+                node.expanded = true;
+              } catch {
+                treeTruncated = true;
+              }
             } else {
               treeTruncated = true;
             }
@@ -1679,13 +1724,13 @@ async function checkGuangya(shareId, shareCode = "", shareUrl = "") {
       rawCode: "ok",
       httpStatus: sumRes.status,
       requestUrl: reqUrl,
-      message: `有效(${totalNum ?? fileTree.length}项)`,
+      message: `有效(${totalNum ?? fileTree.length}项)${directoryRead ? "" : "，目录暂未读取到"}`,
       fileTree,
       totalSize: summarySize || walkedSize,
       sizeExact: summarySize > 0,
       treeTruncated: Boolean(treeTruncated || (totalNum && totalNum > fileTree.length)),
       shareAuthor
-    }, Boolean(accessToken) && (totalNum === null || totalNum <= fileTree.length));
+    }, directoryRead && (totalNum === null || totalNum <= fileTree.length));
   } catch (err) {
     return { result: "uncertain", rawCode: "network_error", httpStatus: 0, requestUrl: reqUrl, message: `光鸭请求异常: ${err?.message || "超时"}` };
   }
@@ -1848,13 +1893,17 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
       if (!sess?.stoken) return { ok: false, message: "无法获取网盘访问令牌" };
       const qs = new URLSearchParams({
         pr: sess.prCode, fr: "pc", uc_param_str: "", pwd_id: sess.shareId, stoken: sess.stoken,
-        pdir_fid: fid, force: "0", _page: String(pageNum), _size: "20", _fetch_banner: "0", _fetch_share: "0", _fetch_total: "0"
+        pdir_fid: fid, force: "0", _page: String(pageNum), _size: "20", _fetch_banner: "0", _fetch_share: "0", _fetch_total: "1"
       });
       const r = await fetchWithTimeout(`${sess.apiBase}/1/clouddrive/share/sharepage/detail?${qs.toString()}`, {
         headers: { Accept: "application/json, text/plain, */*" }
       });
       const j = await r.json().catch(() => null);
-      const arr = Array.isArray(j?.data?.list) ? j.data.list : [];
+      if (!r.ok || Number(j?.code) !== 0 || !Array.isArray(j?.data?.list)) {
+        return { ok: false, message: "网盘未返回有效目录，请重新测活后重试。" };
+      }
+      const arr = j.data.list;
+      if (j.metadata?._total != null) cursorHasMore = pageNum * 20 < Number(j.metadata._total);
       rawKids = arr.map((it) => ({ id: String(it?.fid || ""), name: String(it?.file_name || "").trim(), is_dir: Boolean(it?.dir), size: Number(it?.size || 0) }));
     } else if (pan === "aliyun" || pan === "alipan") {
       let sess = getShareSession("aliyun", `https://www.alipan.com/s/${shareId}`);
@@ -1875,7 +1924,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
       const aliReqBody = { share_id: sess.shareId, parent_file_id: fid, limit: 20 };
       if (pageNum > 1) {
         if (!sess.markers[fid]) {
-          return { ok: true, children: [], addedSize: 0, hasMore: false, nextPage: pageNum };
+          return { ok: false, message: "分页会话已过期，请重新测活后重试。" };
         }
         aliReqBody.marker = sess.markers[fid];
       }
@@ -1885,6 +1934,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         body: JSON.stringify(aliReqBody)
       });
       const j = await r.json().catch(() => null);
+      if (!r.ok || !Array.isArray(j?.items)) return { ok: false, message: "阿里云盘未返回有效目录。" };
       sess.markers[fid] = j?.next_marker ? String(j.next_marker) : "";
       cursorHasMore = Boolean(sess.markers[fid]);
       const arr = Array.isArray(j?.items) ? j.items : [];
@@ -1897,16 +1947,20 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         const infoRes = await fetchWithTimeout(`https://cloud.189.cn/api/open/share/getShareInfoByCodeV2.action?shareCode=${encodeURIComponent(shareId)}`, {
           headers: { Accept: "application/json;charset=UTF-8" }
         });
-        const info = safeJsonParse(await infoRes.text().catch(() => ""));
-        let shareIdNum = String(info?.shareId || "");
-        const rootFileId = String(info?.fileId || "");
-        const shareMode = String(info?.shareMode || (info?.needAccessCode ? "1" : "3"));
-        if (Number(info?.needAccessCode || 0) === 1 && pwd) {
+        const text = await infoRes.text();
+        const json = safeJsonParse(text);
+        const get = (tag) => json?.[tag] ?? text.match(new RegExp(`<${tag}>([^<]*)</${tag}>`, "i"))?.[1]?.trim();
+        let shareIdNum = String(get("shareId") || "");
+        const rootFileId = String(get("fileId") || "");
+        const needsCode = Number(get("needAccessCode") || 0) === 1;
+        const shareMode = String(get("shareMode") || (needsCode ? "1" : "3"));
+        if (needsCode && pwd) {
           const chk = await fetchWithTimeout(`https://cloud.189.cn/api/open/share/checkAccessCode.action?shareCode=${encodeURIComponent(shareId)}&accessCode=${encodeURIComponent(pwd)}`, {
             headers: { Accept: "application/json;charset=UTF-8" }
           });
-          const cj = safeJsonParse(await chk.text().catch(() => ""));
-          if (cj?.shareId) shareIdNum = String(cj.shareId);
+          const checkText = await chk.text();
+          const verifiedID = safeJsonParse(checkText)?.shareId || checkText.match(/<shareId>([^<]+)<\/shareId>/i)?.[1]?.trim();
+          if (verifiedID) shareIdNum = String(verifiedID);
         }
         if (shareIdNum && rootFileId) {
           sess = { shareIdNum, rootFileId, shareMode, accessCode: pwd };
@@ -1923,18 +1977,18 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         const r = await fetchWithTimeout(`https://cloud.189.cn/api/open/share/listShareDir.action?${qs.toString()}`, {
           headers: { Accept: "application/json;charset=UTF-8" }
         });
-        if (!r.ok) return [];
+        if (!r.ok) return null;
         const txt = await r.text().catch(() => "");
         const j = safeJsonParse(txt);
+        if (!j || Number(j.res_code) !== 0 || !j.fileListAO) return null;
         const out = [];
-        if (j && Number(j.res_code) === 0 && j.fileListAO) {
-          for (const d of (j.fileListAO.folderList || [])) out.push({ id: String(d?.id || ""), name: String(d?.name || "").trim(), is_dir: true, size: 0 });
-          for (const f of (j.fileListAO.fileList || [])) out.push({ id: String(f?.id || ""), name: String(f?.name || "").trim(), is_dir: false, size: Number(f?.size || 0) });
-        }
+        for (const d of (j.fileListAO.folderList || [])) out.push({ id: String(d?.id || ""), name: String(d?.name || "").trim(), is_dir: true, size: 0 });
+        for (const f of (j.fileListAO.fileList || [])) out.push({ id: String(f?.id || ""), name: String(f?.name || "").trim(), is_dir: false, size: Number(f?.size || 0) });
         return out;
       };
       rawKids = await fetchDir(sess.rootFileId);
-      if (rawKids.length === 0 && fid !== sess.rootFileId) rawKids = await fetchDir(fid);
+      if (!rawKids && fid !== sess.rootFileId) rawKids = await fetchDir(fid);
+      if (!rawKids) return { ok: false, message: "天翼云盘未返回有效目录。" };
     } else if (pan === "mobile" || pan === "139") {
       let sess = getShareSession("mobile", shareUrl);
       if (!sess?.linkId) {
@@ -1958,7 +2012,10 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         })
       });
       const j = await r.json().catch(() => null);
-      if (j && String(j.resultCode ?? "") === "0" && j.data) {
+      if (!r.ok || String(j?.resultCode ?? "") !== "0" || !j?.data) {
+        return { ok: false, message: "移动云盘未返回有效目录。" };
+      }
+      {
         const dirs = (j.data.caLst || []).map((x) => ({ id: String(x?.caID || ""), name: String(x?.caName || "").trim(), is_dir: true, size: 0 }));
         const files = (j.data.coLst || []).map((x) => ({ id: String(x?.coID || ""), name: String(x?.coName || "").trim(), is_dir: false, size: Number(x?.coSize || 0) }));
         rawKids = [...dirs, ...files];
@@ -1972,7 +2029,10 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         headers: { Accept: "application/json, text/plain, */*", Platform: "web" }
       });
       const j = await r.json().catch(() => null);
-      const arr = Array.isArray(j?.data?.InfoList) ? j.data.InfoList : [];
+      if (!r.ok || ![0, 200].includes(Number(j?.code)) || !Array.isArray(j?.data?.InfoList)) {
+        return { ok: false, message: "123云盘未返回有效目录。" };
+      }
+      const arr = j.data.InfoList;
       rawKids = arr.map((it) => ({ id: String(it?.FileId || ""), name: String(it?.FileName || "").trim(), is_dir: Number(it?.Type) === 1, size: Number(it?.Size || 0) }));
     } else if (pan === "115" || pan === "pan115") {
       const qs = new URLSearchParams({ share_code: shareId, receive_code: pwd, offset: String((pageNum - 1) * 20), limit: "20", cid: fid });
@@ -1980,7 +2040,8 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         headers: { Accept: "application/json, text/javascript, */*; q=0.01" }
       });
       const j = await r.json().catch(() => null);
-      const arr = Array.isArray(j?.data?.list) ? j.data.list : [];
+      if (!r.ok || !j?.state || !Array.isArray(j?.data?.list)) return { ok: false, message: "115网盘未返回有效目录。" };
+      const arr = j.data.list;
       rawKids = arr.map((it) => ({ id: String(it?.cid || ""), name: String(it?.n || "").trim(), is_dir: !it?.fid && Boolean(it?.cid), size: Number(it?.s || 0) }));
     } else if (pan === "xunlei" || pan === "thunder") {
       let sess = getShareSession("xunlei", shareUrl);
@@ -2006,7 +2067,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
       else if (pwd) subQs.set("pass_code", pwd);
       if (pageNum > 1) {
         if (!sess.pageTokens[fid]) {
-          return { ok: true, children: [], addedSize: 0, hasMore: false, nextPage: pageNum };
+          return { ok: false, message: "分页会话已过期，请重新测活后重试。" };
         }
         subQs.set("page_token", sess.pageTokens[fid]);
       }
@@ -2015,6 +2076,7 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
       if (cap) hdrs["x-captcha-token"] = cap;
       const r = await fetchWithTimeout(`https://api-pan.xunlei.com/drive/v1/share/detail?${subQs.toString()}`, { method: "GET", headers: hdrs });
       const j = await r.json().catch(() => null);
+      if (!r.ok || !Array.isArray(j?.files)) return { ok: false, message: "迅雷网盘未返回有效目录。" };
       sess.pageTokens[fid] = j?.next_page_token ? String(j.next_page_token) : "";
       cursorHasMore = Boolean(sess.pageTokens[fid]);
       const arr = Array.isArray(j?.files) ? j.files : [];
@@ -2034,7 +2096,10 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
       });
       const r = await fetch(`https://pan.baidu.com/share/list?${qs.toString()}`, { credentials: "include", headers: { Accept: "application/json, text/plain, */*" } });
       const j = await r.json().catch(() => null);
-      const arr = Array.isArray(j?.list) ? j.list : [];
+      if (!r.ok || Number(j?.errno) !== 0 || !Array.isArray(j?.list)) {
+        return { ok: false, message: "百度网盘未返回有效目录，请重新测活后重试。" };
+      }
+      const arr = j.list;
       rawKids = arr.map((it) => ({ id: String(it?.path || it?.fs_id || ""), name: String(it?.server_filename || "").trim(), is_dir: Number(it?.isdir) === 1, size: Number(it?.size || 0) }));
     } else if (pan === "guangya" || pan === "guangyapan") {
       const jsonHeaders = { "Content-Type": "application/json", Accept: "application/json, text/plain, */*" };
@@ -2049,34 +2114,22 @@ async function expandSingleFolder({ panType, shareUrl, shareCode = "", folderId,
         });
         const tkJson = await tkRes.json().catch(() => null);
         if (tkJson?.data?.accessToken) {
-          sess = { shareId, accessToken: String(tkJson.data.accessToken), cursors: {} };
+          sess = { shareId, accessToken: String(tkJson.data.accessToken) };
           setShareSession("guangya", shareUrl, sess);
         }
       }
       if (!sess?.accessToken) return { ok: false, message: "无法获取光鸭分享访问令牌" };
-      if (!sess.cursors) sess.cursors = {};
-      const listBody = { accessToken: sess.accessToken, pageSize: 20, parentId: fid };
-      if (pageNum > 1) {
-        const savedCur = sess.cursors[fid];
-        listBody.cursor = (savedCur !== undefined && savedCur !== null && savedCur !== "")
-          ? savedCur
-          : (pageNum - 1) * 20;
-      }
+      const offset = (pageNum - 1) * 20;
+      const listBody = { shareId, accessToken: sess.accessToken, pageSize: 20, parentId: fid, page: pageNum - 1 };
+      if (offset > 0) listBody.cursor = offset;
       const r = await fetchWithTimeout("https://api.guangyapan.com/userres/v1/get_share_page_files_list", {
         method: "POST",
         headers: jsonHeaders,
         body: JSON.stringify(listBody)
       });
-      const j = await r.json().catch(() => null);
-      const ldata = j?.data || {};
-      const nextCursor = ldata.cursor !== undefined && ldata.cursor !== null
-        ? ldata.cursor
-        : (ldata.nextCursor || null);
-      sess.cursors[fid] = nextCursor;
-      cursorHasMore = ldata.hasMore !== undefined
-        ? Boolean(ldata.hasMore)
-        : (Array.isArray(ldata.list) && ldata.list.length >= 20 && nextCursor !== null && nextCursor !== "");
-      const arr = Array.isArray(ldata.list) ? ldata.list : [];
+      const j = safeJsonParse(await r.text());
+      const { items: arr, hasMore } = readGuangyaPage(r, j, offset, 20);
+      cursorHasMore = hasMore;
       rawKids = arr.map((it) => ({
         id: String(it?.fileId || it?.id || ""),
         name: String(it?.fileName || it?.name || "").trim(),
@@ -2172,6 +2225,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ok: Boolean(res.ok),
         slug: msg.slug || "",
         folderPath: msg.folderPath || "",
+        requestId: msg.requestId,
+        has_more: Boolean(res.hasMore),
+        next_page: Number(res.nextPage || 2),
         message: res.message || "",
         children: res.children || [],
         file_tree: serverData?.accepted ? serverData.file_tree : null,
