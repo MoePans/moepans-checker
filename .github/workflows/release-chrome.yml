@@ -15,6 +15,8 @@ on:
       - "rules.json"
       - "icons/**"
   workflow_dispatch:
+  schedule:
+    - cron: "23 */3 * * *"
 
 permissions:
   contents: write
@@ -55,6 +57,7 @@ jobs:
           done
 
       - name: Stage Chrome extension
+        if: github.event_name != 'schedule'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -63,6 +66,7 @@ jobs:
           (cd dist/moepans-checker && zip -r "../moepans-checker-v${VERSION}.zip" .)
 
       - name: Pack signed Chrome CRX3 package
+        if: github.event_name != 'schedule'
         env:
           CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
         run: |
@@ -90,10 +94,11 @@ jobs:
           fi
 
       - name: Clean up private key
-        if: always()
+        if: always() && github.event_name != 'schedule'
         run: rm -f "${RUNNER_TEMP}/moepans-checker.pem"
 
       - name: Publish Chrome release assets
+        if: github.event_name != 'schedule'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -120,7 +125,19 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Check for a missing Firefox release asset
+        id: firefox_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-and-release.outputs.version }}
+        run: |
+          assets=$(gh release view "v${VERSION}" --json assets --jq '.assets[].name')
+          if ! grep -Fxq moepans-checker-firefox.xpi <<< "$assets"; then
+            echo "needs_xpi=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Stage Firefox extension
+        if: steps.firefox_release.outputs.needs_xpi == 'true'
         run: |
           mkdir -p dist/firefox dist/firefox-signed
           cp -r manifest.json background.js content_moepans.js content_netdisk.js popup.html popup.js rules.json icons dist/firefox/
@@ -145,6 +162,7 @@ jobs:
 
       - name: Check Mozilla AMO credentials and existing version
         id: amo_auth
+        if: steps.firefox_release.outputs.needs_xpi == 'true'
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
@@ -213,14 +231,23 @@ jobs:
             `${amoOrigin}/api/v5/addons/addon/${id}/versions/${version}/`, "application/json"
           );
           if (versionResponse.status === 404) {
+            if (process.env.GITHUB_EVENT_NAME === "schedule") {
+              console.log("Firefox version is not available from AMO yet; scheduled runs do not submit it.");
+              process.exit(0);
+            }
             appendFileSync(process.env.GITHUB_OUTPUT, "needs_signing=true\n");
             process.exit(0);
           }
           if (!versionResponse.ok) throw new Error(`AMO version lookup failed: HTTP ${versionResponse.status}`);
 
           const existing = await versionResponse.json();
-          if (existing.version !== manifest.version || existing.is_disabled || existing.file?.status !== "public") {
-            throw new Error("This version already exists on AMO but is not approved and available. Check its status in Developer Hub.");
+          if (existing.version !== manifest.version || existing.is_disabled || existing.file?.status === "disabled") {
+            throw new Error("AMO returned a different or disabled version. Check its status in Developer Hub.");
+          }
+          if (existing.file?.status !== "public") {
+            console.log("::notice::AMO already has this version. It is not available for download yet.");
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, "Firefox XPI is awaiting availability on Mozilla AMO. A scheduled check will retry the download.\n");
+            process.exit(0);
           }
           const file = existing.file;
           if (!file.url || !/^sha256:[0-9a-f]{64}$/i.test(file.hash)) {
@@ -252,16 +279,23 @@ jobs:
           AMO_JWT_ISSUER=$(node -p 'process.env.AMO_JWT_ISSUER.trim()')
           AMO_JWT_SECRET=$(node -p 'process.env.AMO_JWT_SECRET.trim()')
 
-          npx --yes web-ext sign \
+          set -o pipefail
+          sign_log="${RUNNER_TEMP}/firefox-sign.log"
+          if ! npx --yes web-ext sign \
             --channel=unlisted \
             --source-dir="${GITHUB_WORKSPACE}/dist/firefox" \
             --artifacts-dir="${GITHUB_WORKSPACE}/dist/firefox-signed" \
             --api-key="$AMO_JWT_ISSUER" \
             --api-secret="$AMO_JWT_SECRET" \
-            --approval-timeout=900000 || {
-            echo "::error::Firefox signing did not finish. If AMO accepted the upload and is still reviewing it, rerun this job after approval to reuse the signed XPI."
+            --approval-timeout=900000 2>&1 | tee "$sign_log"; then
+            if grep -Fq 'Approval: timeout exceeded' "$sign_log"; then
+              echo "::notice::AMO accepted the Firefox upload. A scheduled run will collect it after approval."
+              echo "Firefox XPI is awaiting Mozilla approval. The GitHub release has no signed Firefox asset yet." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::Firefox signing failed. See the Mozilla response above."
             exit 1
-          }
+          fi
 
           shopt -s nullglob
           xpis=("${GITHUB_WORKSPACE}/dist/firefox-signed/"*.xpi)

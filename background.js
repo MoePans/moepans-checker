@@ -1340,6 +1340,20 @@ async function checkBaidu(shareUrl, shareCode = "") {
 
   if (!surl) return fallbackHtml();
 
+  async function readAuthorFromSharePage() {
+    try {
+      const pageUrl = new URL(shareUrl);
+      const shareHosts = ["pan.baidu.com", "yun.baidu.com"];
+      if (pageUrl.protocol !== "https:" || !shareHosts.includes(pageUrl.hostname)) return "";
+      // Password-protected shares can redirect to /share/init, which includes the share owner.
+      const page = await fetchWithTimeout(pageUrl.toString(), { redirect: "follow" }, 3500);
+      if (page.ok && shareHosts.includes(new URL(page.url || pageUrl).hostname)) {
+        return readBaiduShareAuthor(await page.text());
+      }
+    } catch {}
+    return "";
+  }
+
   const fetchBaidu = async (url, options = {}) => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
@@ -1380,7 +1394,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
             sekey = String(vData.randsk);
           }
         } else if (vErrno === -9 || vErrno === -12) {
-          return { result: "ok", rawCode: String(vErrno), httpStatus: vRes.status, requestUrl: verifyUrl, message: "链接有效(提取码错误或需提取码)" };
+          return { result: "ok", rawCode: String(vErrno), httpStatus: vRes.status, requestUrl: verifyUrl, message: "链接有效(提取码错误或需提取码)", shareAuthor: await readAuthorFromSharePage() };
         } else if ([-7, 105, 110, 115, 145].includes(vErrno)) {
           return { result: "dead", rawCode: String(vErrno), httpStatus: vRes.status, requestUrl: verifyUrl, message: String(vData?.err_msg || vData?.show_msg || "百度分享已失效或取消") };
         }
@@ -1426,7 +1440,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
     const errno = Number(data.errno);
     const errMsg = String(data.show_msg || data.errmsg || "");
     if (errno === -9 || errno === -12) {
-      return { result: "ok", rawCode: String(errno), httpStatus, requestUrl: listUrl, message: "链接有效(需提取码)" };
+      return { result: "ok", rawCode: String(errno), httpStatus, requestUrl: listUrl, message: "链接有效(需提取码)", shareAuthor: await readAuthorFromSharePage() };
     }
     if ([-7, 105, 110, 115, 145].includes(errno)) {
       return { result: "dead", rawCode: String(errno), httpStatus, requestUrl: listUrl, message: errMsg || "百度分享已失效或取消" };
@@ -1476,16 +1490,7 @@ async function checkBaidu(shareUrl, shareCode = "") {
       }));
     });
 
-    let shareAuthor = String(data.linkusername || data.uname || data.user?.uname || "").trim();
-    if (!shareAuthor) {
-      try {
-        const pageUrl = new URL(shareUrl);
-        if (pageUrl.protocol === "https:" && ["pan.baidu.com", "yun.baidu.com"].includes(pageUrl.hostname)) {
-          const page = await fetchWithTimeout(pageUrl.toString(), { redirect: "error" }, 3500);
-          if (page.ok) shareAuthor = readBaiduShareAuthor(await page.text());
-        }
-      } catch {}
-    }
+    const shareAuthor = String(data.linkusername || "").trim() || await readAuthorFromSharePage();
     return withConfirmedEmpty({
       result: "ok",
       rawCode: "0",
@@ -1835,7 +1840,11 @@ async function runTasksWithLimit(origin, tasks, tabId) {
 
       if (tabId) {
         const payload = (serverRes && serverRes.accepted)
-          ? { ...serverRes, check_result: checkRes.result, check_message: checkRes.message || "" }
+          ? {
+              ...serverRes,
+              tree_truncated: Boolean(serverRes.tree_truncated || checkRes.treeTruncated),
+              check_result: checkRes.result, check_message: checkRes.message || ""
+            }
           : {
               accepted: false,
               slug: task.slug,
