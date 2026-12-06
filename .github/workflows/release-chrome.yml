@@ -258,8 +258,8 @@ jobs:
             --artifacts-dir="${GITHUB_WORKSPACE}/dist/firefox-signed" \
             --api-key="$AMO_JWT_ISSUER" \
             --api-secret="$AMO_JWT_SECRET" \
-            --approval-timeout=300000 || {
-            echo "::error::Firefox signing failed after AMO accepted the configured credential. Check the upload error above."
+            --approval-timeout=900000 || {
+            echo "::error::Firefox signing did not finish. If AMO accepted the upload and is still reviewing it, rerun this job after approval to reuse the signed XPI."
             exit 1
           }
 
