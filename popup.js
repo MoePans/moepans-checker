@@ -54,6 +54,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const items = Array.isArray(p.fileTree) ? p.fileTree : [];
     previewTitle.textContent = `最近采样目录预览 (${p.panType || "-"} #${p.slug || "-"})`;
     const metaParts = [];
+    if (p.serverAccepted === false) metaParts.push("仅本地预览 · 未保存");
     if (p.shareAuthor) metaParts.push(`分享者: ${escapeHtml(p.shareAuthor)}`);
     const isTrunc = Boolean(p.treeTruncated) || items.some((x) => x.is_dir && x.expanded === false);
     if (p.totalSize > 0) metaParts.push(`大小: ${escapeHtml(formatSize(p.totalSize, isTrunc && !p.sizeExact))}`);
@@ -120,6 +121,7 @@ document.addEventListener("DOMContentLoaded", () => {
           chrome.runtime.sendMessage(
             {
               action: "EXPAND_FOLDER",
+              localOnly: p.serverAccepted === false,
               origin: p.origin || "",
               slug: p.slug || "",
               panType: p.panType || "",
@@ -175,7 +177,7 @@ document.addEventListener("DOMContentLoaded", () => {
       "=================================="
     ].join("\n");
     const lines = logs
-      .map((l) => `[${l.iso || l.time}] [${l.mode}] [${l.panType || "-"}] #${l.slug || "-"} result=${l.result} http=${l.httpStatus ?? "-"} code=${l.rawCode || "-"} server=${l.serverAccepted ? l.serverStatus : "rejected:" + (l.serverStatus || "")} author=${l.shareAuthor || "-"} size=${l.totalSize || 0} tree=${l.treeCount || 0} msg=${l.message || ""} url=${l.shareUrl || ""} api=${l.requestUrl || "-"}`)
+      .map((l) => `[${l.iso || l.time}] [${l.mode}] [${l.panType || "-"}] #${l.slug || "-"} result=${l.result} http=${l.httpStatus ?? "-"} code=${l.rawCode || "-"} server=${l.serverAccepted ? l.serverStatus : "rejected:" + (l.serverStatus || "")} elapsed_ms=${l.elapsedMs ?? "-"} retry=${l.retryReason || "-"} author=${l.shareAuthor || "-"} size=${l.totalSize || 0} tree=${l.treeCount || 0} msg=${l.message || ""}`)
       .join("\n");
     return `${header}\n${lines}\n`;
   }
@@ -194,7 +196,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const extra = [
           l.shareAuthor ? `分享者:${l.shareAuthor}` : "",
           l.totalSize > 0 ? `大小:${formatSize(l.totalSize)}` : "",
-          l.treeCount > 0 ? `目录:${l.treeCount}项` : ""
+          l.treeCount > 0 ? `目录:${l.treeCount}项` : "",
+          l.retryReason ? "重试原因: " + l.retryReason : "",
+          l.elapsedMs != null ? (l.elapsedMs / 1000).toFixed(1) + " 秒" : ""
         ].filter(Boolean).join(" · ");
         return `<div class="log-item">
           <div><span class="badge ${cls}">${tag}</span><span>[${escapeHtml(l.time)}] ${escapeHtml(l.mode)} · ${escapeHtml(l.panType || "-")} · #${escapeHtml(l.slug || "-")}</span></div>

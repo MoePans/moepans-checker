@@ -36,7 +36,7 @@
 
   // 接收来自 MoePans 网页的消息
   window.addEventListener("message", (event) => {
-    if (event.source !== window || !event.data || typeof event.data !== "object") return;
+    if (event.source !== window || event.origin !== window.location.origin || !event.data || typeof event.data !== "object") return;
     const msg = event.data;
 
     if (msg.type === "MOEPANS_PING_EXTENSION") {
@@ -93,7 +93,21 @@
 
   // 接收来自 background.js 的状态更新并推给 MoePans 网页实时刷新徽章
   try {
-    chrome.runtime.onMessage.addListener((msg) => {
+    chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
+      if (msg?.origin && msg.origin !== window.location.origin) return false;
+      if (msg?.action === "MOEPANS_RETRY_REPORT" && msg.origin === window.location.origin) {
+        // Keep the lease out of window.postMessage and only use this site's endpoint.
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        fetch(window.location.origin + "/api/client/check/report", {
+          method: "POST", credentials: "omit", redirect: "error", signal: controller.signal,
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify(msg.report)
+        }).then(async response => {
+          const data = response.ok ? await response.json() : null;
+          respond(typeof data?.accepted === "boolean" ? data : null);
+        }).catch(() => respond(null)).finally(() => clearTimeout(timer));
+        return true;
+      }
       if (msg && msg.action === "MOEPANS_STATUS_UPDATED" && msg.payload) {
         window.postMessage({ type: "MOEPANS_CHECK_RESULT", payload: msg.payload }, window.location.origin);
       } else if (msg && msg.action === "MOEPANS_FOLDER_EXPANDED" && msg.payload) {

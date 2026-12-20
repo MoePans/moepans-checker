@@ -1,5 +1,5 @@
 /**
- * MoePans 测活助手 - Background Service Worker (MV3) v1.0.3
+ * MoePans 测活助手 - Background Service Worker (MV3)
  * 双轨测活引擎 + 内置可导出排查日志（最近 100 条）：
  * 1. 被动模式（默认开启，零额外请求）：追踪从 MoePans 点击打开的网盘链接，由网盘页 DOM 识别回传
  * 2. 主动模式（可选开启，租约限量）：并发=2、带随机抖动的轻量队列，严格使用后端签发的 lease_token 回传
@@ -1769,29 +1769,99 @@ async function checkSingleTask(task) {
 
 async function postReport(origin, payload) {
   try {
-    const res = await fetchWithTimeout(`${origin}/api/client/check/report`, {
-      method: "POST",
+    const res = await fetchWithTimeout(origin + "/api/client/check/report", {
+      method: "POST", redirect: "error", credentials: "omit",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-    const text = await res.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch {}
-    if (!res.ok) return { accepted: false, reason: `HTTP ${res.status}`, raw: text.slice(0, 120) };
-    return json;
-  } catch (err) {
-    return { accepted: false, reason: `上报失败: ${err?.message || "网络异常"}` };
+    if (!res.ok) return { accepted: false, reason: "HTTP " + res.status };
+    const data = await res.json();
+    if (typeof data?.accepted === "boolean") return data;
+  } catch {
+    return { accepted: false, reason: "report_network_error" };
   }
+  return { accepted: false, reason: "invalid_report_response" };
+}
+
+// Retry at most once. A lost response may already have committed, so never
+// replace the token after a transport error or replay a vote on a new lease.
+async function reportActive(origin, tabId, task, report, elapsed) {
+  const first = await postReport(origin, report);
+  if (first.accepted || first.compliance_rejected || first.status === "rejected") return first;
+  const reason = first.reason;
+  let next;
+  if (reason === "lease_ip_changed" && Number.isInteger(tabId)) {
+    // The tab that claimed the lease may use a different network route.
+    try {
+      next = await chrome.tabs.sendMessage(tabId, {
+        action: "MOEPANS_RETRY_REPORT", origin, report
+      }, { frameId: 0 });
+    } catch {}
+  } else if (reason === "report_network_error" || /^HTTP 50[234]$/.test(reason)) {
+    next = await postReport(origin, report);
+  } else if (report.result === "ok" && (reason === "lease_expired" ||
+      (reason === "invalid_or_expired_lease" && elapsed >= (Number(task.expires_in) || 30) * 1000))) {
+    try {
+      const response = await fetchWithTimeout(origin + "/api/client/check/claim", {
+        method: "POST", redirect: "error", credentials: "omit",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slugs: [task.slug], max_tasks: 1, force: true })
+      });
+      if (!response.ok) throw new Error();
+      const claim = await response.json();
+      const fresh = claim?.tasks?.[0];
+      if (!fresh?.lease_token || fresh.lease_token === task.lease_token) {
+        next = { accepted: false, reason: claim?.skip_reason === "in_lease" ? "in_lease" : "lease_renew_failed" };
+      } else if (fresh.slug !== task.slug || fresh.pan_type !== task.pan_type ||
+          fresh.share_link !== task.share_link || (fresh.share_code || "") !== (task.share_code || "")) {
+        next = { accepted: false, reason: "share_url_changed" };
+      } else {
+        next = await postReport(origin, { ...report, lease_token: fresh.lease_token });
+      }
+    } catch {
+      next = { accepted: false, reason: "lease_renew_failed" };
+    }
+  } else {
+    return first;
+  }
+  return { ...(next || first), retryReason: reason };
+}
+
+function activeUpdate(task, check, saved) {
+  if (saved.accepted) {
+    return { ...saved, tree_truncated: Boolean(saved.tree_truncated || check.treeTruncated),
+      check_result: check.result, check_message: check.message || "" };
+  }
+  const update = { accepted: false, slug: task.slug, alive_status: "unknown",
+    check_result: check.result, check_message: saved.reason || "上报未受理" };
+  if (saved.compliance_rejected || saved.status === "rejected") {
+    update.compliance_rejected = true;
+  } else if (check.result === "ok" && Array.isArray(check.fileTree) && check.fileTree.length &&
+      /^(lease_expired|lease_ip_changed|invalid_or_expired_lease|lease_renew_failed|in_lease|report_network_error|HTTP 50[234])$/.test(saved.reason)) {
+    // Only the originating detail view may use this read-only, unsaved sample.
+    update.local_preview = {
+      share_link: task.share_link, truncated: Boolean(check.treeTruncated),
+      file_tree: check.fileTree.slice(0, 80).map(({ name, path, depth, size, is_dir }) =>
+        ({ name, path, depth, size, is_dir }))
+    };
+  }
+  return update;
 }
 
 async function runTasksWithLimit(origin, tasks, tabId) {
+  const started = Date.now();
   const queue = [...tasks];
   const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
     while (queue.length > 0) {
       const task = queue.shift();
-      if (!task) break;
-      const checkRes = await checkSingleTask(task);
-      const serverRes = await postReport(origin, {
+      if (!task?.lease_token || !task.slug || !task.share_link) continue;
+      let checkRes;
+      try {
+        checkRes = await checkSingleTask(task);
+      } catch {
+        checkRes = { result: "uncertain", rawCode: "probe_failed", message: "网盘探测未完成" };
+      }
+      const serverRes = await reportActive(origin, tabId, task, {
         slug: task.slug,
         share_url: task.share_link,
         lease_token: task.lease_token,
@@ -1804,16 +1874,18 @@ async function runTasksWithLimit(origin, tasks, tabId) {
         tree_truncated: Boolean(checkRes.treeTruncated),
         size_exact: Boolean(checkRes.sizeExact),
         share_author: checkRes.shareAuthor || ""
-      });
+      }, Date.now() - started);
       if (checkRes.result === "ok") await bumpStat("activeOk");
       else if (checkRes.result === "dead") await bumpStat("activeDead");
 
       const treeArr = Array.isArray(checkRes.fileTree) ? checkRes.fileTree : [];
       const authorStr = checkRes.shareAuthor || "";
       const totalBytes = Number(checkRes.totalSize || 0);
-      if (treeArr.length > 0 || authorStr || totalBytes > 0) {
+      const blocked = serverRes.compliance_rejected || serverRes.status === "rejected";
+      if (!blocked && (treeArr.length > 0 || authorStr || totalBytes > 0)) {
         chrome.storage.local.set({
           lastPreview: {
+            serverAccepted: serverRes.accepted,
             origin: origin || "",
             slug: task.slug || "",
             panType: task.pan_type || "",
@@ -1841,26 +1913,16 @@ async function runTasksWithLimit(origin, tasks, tabId) {
         shareAuthor: authorStr,
         totalSize: totalBytes,
         treeCount: treeArr.length,
-        serverAccepted: Boolean(serverRes?.accepted),
-        serverStatus: serverRes?.alive_status || serverRes?.reason || ""
+        elapsedMs: Date.now() - started,
+        retryReason: serverRes.retryReason || "",
+        serverAccepted: serverRes.accepted && !blocked,
+        serverStatus: blocked ? "compliance_rejected" : serverRes.reason || serverRes.alive_status || ""
       });
 
-      if (tabId) {
-        const payload = (serverRes && serverRes.accepted)
-          ? {
-              ...serverRes,
-              tree_truncated: Boolean(serverRes.tree_truncated || checkRes.treeTruncated),
-              check_result: checkRes.result, check_message: checkRes.message || ""
-            }
-          : {
-              accepted: false,
-              slug: task.slug,
-              alive_status: "unknown",
-              check_result: checkRes.result,
-              check_message: serverRes?.reason || "上报未受理"
-            };
+      if (Number.isInteger(tabId)) {
+        const payload = activeUpdate(task, checkRes, serverRes);
         chrome.tabs.sendMessage(tabId, {
-          action: "MOEPANS_STATUS_UPDATED",
+          action: "MOEPANS_STATUS_UPDATED", origin,
           payload
         }).catch(() => {});
       }
@@ -2221,7 +2283,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const res = await expandSingleFolder(msg);
       let serverData = null;
-      if (res.ok && msg.origin && msg.slug) {
+      if (res.ok && msg.origin && msg.slug && !msg.localOnly) {
         try {
           const sRes = await fetchWithTimeout(`${msg.origin}/api/client/check/expand-folder`, {
             method: "POST",
@@ -2261,7 +2323,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try {
           const st = await chrome.storage.local.get(["lastPreview"]);
           const lp = st.lastPreview;
-          if (lp && lp.slug === payload.slug) {
+          if (lp && lp.origin === msg.origin && lp.slug === payload.slug && lp.shareUrl === msg.shareUrl) {
             if (Array.isArray(payload.file_tree) && payload.file_tree.length > 0) {
               lp.fileTree = payload.file_tree;
               lp.treeTruncated = Boolean(payload.tree_truncated);
@@ -2296,7 +2358,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === "RUN_ACTIVE_TASKS") {
-    const origin = msg.origin;
+    let origin;
+    try { origin = new URL(sender.url).origin; } catch { return false; }
+    if (origin !== msg.origin || !/^https?:\/\//.test(origin)) return false;
     const tasks = Array.isArray(msg.tasks) ? msg.tasks.slice(0, 5) : [];
     const tabId = sender?.tab?.id;
     runTasksWithLimit(origin, tasks, tabId).then(() => sendResponse({ done: true }));
