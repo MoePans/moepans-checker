@@ -283,10 +283,14 @@ jobs:
           AMO_JWT_SECRET=$(node -p 'process.env.AMO_JWT_SECRET.trim()')
 
           set -o pipefail
+          # web-ext writes .amo-upload-uuid into its source directory.
+          # Keep the staged files untouched for the exact XPI comparison.
+          sign_source=$(mktemp -d "${RUNNER_TEMP}/firefox-source.XXXXXXXX")
+          cp -R dist/firefox/. "$sign_source/"
           sign_log="${RUNNER_TEMP}/firefox-sign.log"
           if ! npx --yes web-ext sign \
             --channel=unlisted \
-            --source-dir="${GITHUB_WORKSPACE}/dist/firefox" \
+            --source-dir="$sign_source" \
             --artifacts-dir="${GITHUB_WORKSPACE}/dist/firefox-signed" \
             --api-key="$AMO_JWT_ISSUER" \
             --api-secret="$AMO_JWT_SECRET" \
